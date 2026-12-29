@@ -857,10 +857,7 @@ priv fn extract_last_kv_u64(text: str, key: str) -> Option<u64> {
 /// Classifies a `blood test --fail-fast` execution using Blood's authoritative summary counts
 /// (`executed=`, `failed=`, `refused=`) plus timeout status.
 /// Compiler refusals (`refused > 0` or `executed == 0` on error) are ALWAYS `Unviable`, never `Killed`.
-priv fn classify_test_output(exit_ok: bool, timed_out: bool, stdout: str, stderr: str) -> MutantStatus {
-    if timed_out {
-        return MutantStatus.Timeout
-    }
+priv fn classify_test_output(exit_ok: bool, stdout: str, stderr: str) -> MutantStatus {
     let combined: str = "$stdout\n$stderr"
     let executed: Option<u64> = extract_last_kv_u64(combined, "executed=")
     let failed: Option<u64> = extract_last_kv_u64(combined, "failed=")
@@ -887,20 +884,22 @@ priv fn classify_test_output(exit_ok: bool, timed_out: bool, stdout: str, stderr
         return MutantStatus.Unviable
     }
 
-    // Detect Blood's own per-test timeout before generic failure classification.
-    if contains_substr(combined, "timed out") || contains_substr(combined, "timeout after") {
-        return MutantStatus.Timeout
-    }
-
-    match failed {
-        .Some(fl) => {
+    // An incomplete timeout diagnostic cannot fall through to the trap rule.
+    let timeout = contains_substr(combined, "timed out") || contains_substr(combined, "timeout after")
+    match (executed, failed) {
+        (.Some(ex), .Some(fl)) => {
+            if ex == 0 { return MutantStatus.Unviable }
             if fl > 0 {
+                if timeout {
+                    return MutantStatus.Timeout
+                }
                 return MutantStatus.Killed
             }
         }
-        .None => {}
+        _ => {}
     }
 
+    if timeout { return MutantStatus.Unviable }
     match executed {
         .Some(ex) => {
             if ex == 0 {

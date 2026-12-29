@@ -1,0 +1,82 @@
+namespace blood_mutants
+
+// Blood's --timeout is per test. The outer wall budget also includes compilation
+// and the rest of the suite. It is never evidence that a mutant was killed.
+priv fn watchdog_ns(seconds: u64) -> u64 {
+    (seconds + 5) * 1_000_000_000
+}
+
+// A native K2 worker can lead a different process group. Give the test
+// launcher a chance to stop and reap its own workers before forcing teardown.
+priv fn stop_test(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let pid: u32 = std.sys.IoChild.pid(child)
+    if pid != 0u32 && !(std.os.target() is .Windows) {
+        if (try std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM)) is .Ok(_) {
+            let _ = std.sys.IoChild.wait_within(mut child, 2_000_000_000) ?? .None
+        }
+    }
+    // Consume the handle even if TERM worked. abort also cleans up any
+    // remaining members of the private process group and closes the pipes.
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn run_test(
+    cmd: std.sys.Command,
+    seconds: u64,
+    stop: std.sync.Atomic<bool>,
+) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    if stop.load(.Acquire) || std.tasks.scope_cancelled() {
+        fail Error.Io("test run cancelled")
+    }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: false, detached: false,
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, options) catch {
+        e => fail Error.Io("could not start blood test: $e")
+    }
+    let start: u64 = std.perf.now_ns()
+    let budget: u64 = watchdog_ns(seconds)
+    loop {
+        let elapsed: u64 = std.perf.now_ns() - start
+        if stop.load(.Acquire) || std.tasks.scope_cancelled() {
+            stop_test(move child)
+            fail Error.Io("test run cancelled")
+        }
+        if elapsed >= budget {
+            stop_test(move child)
+            fail Error.Io("outer timeout after ${seconds + 5}s, incomplete run, no kill credited")
+        }
+        // wait_within drains both pipes while waiting and preserves their bytes.
+        let slice: u64 = if budget - elapsed < 50_000_000 { budget - elapsed } else { 50_000_000 }
+        let done = std.sys.IoChild.wait_within(mut child, slice) catch {
+            e => {
+                stop_test(move child)
+                fail Error.Io("waiting for blood test: $e")
+            }
+        }
+        if done is .Some(status) {
+            // A dead launcher can leave group members holding the capture pipes.
+            if !(status is .Code { .. }) {
+                std.sys.IoChild.abort(move child)
+                fail Error.Io("blood test launcher interrupted, no kill credited")
+            }
+            let out = std.sys.IoChild.close(move child) catch {
+                e => fail Error.Io("collecting blood test: $e")
+            }
+            if out.timed_out {
+                fail Error.Io("blood test launcher timed out, no kill credited")
+            }
+            return out
+        }
+    }
+}
+
+// Both pools join their workers before removing sandboxes. Preserve the first
+// failure so a sibling's cancellation cannot obscure the original diagnostic.
+priv fn stop_on_error(result: Result<(), Error>, stop: std.sync.Atomic<bool>) -> Result<(), Error> {
+    if result is .Err(_) && !stop.swap(true, .AcqRel) {
+        return result.clone()
+    }
+    .Ok(())
+}

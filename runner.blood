@@ -122,13 +122,13 @@ priv fn resolve_blood_bin(override: Option<str>) -> str needs { std.sys.Env, std
 
 priv fn build_child_env() -> Vec<str> needs { std.sys.Env } {
     let raw: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
-    let env: Vec<str> = Vec.with_capacity(raw.len() + 1)
+    let env: Vec<str> = Vec.with_capacity(raw.len() + 2)
     for entry in raw {
         let k_res: Result<str, std.Malformed> = try std.text.from_utf8(std.bytes.Bytes.into_vec(entry.key.clone()))
         let v_res: Result<str, std.Malformed> = try std.text.from_utf8(std.bytes.Bytes.into_vec(entry.value.clone()))
         match (k_res, v_res) {
             (.Ok(k), .Ok(v)) => {
-                if !k.is_empty() && k != "BLOOD_NO_VERDICT_CACHE" {
+                if !k.is_empty() && k != "BLOOD_NO_VERDICT_CACHE" && k != "BLOOD_JOBS" {
                     env.push("$k=$v")
                 }
             }
@@ -136,6 +136,8 @@ priv fn build_child_env() -> Vec<str> needs { std.sys.Env } {
         }
     }
     env.push("BLOOD_NO_VERDICT_CACHE=1")
+    // Parallelism belongs to the outer sandbox pool, not each nested test runner.
+    env.push("BLOOD_JOBS=1")
     env
 }
 
@@ -348,7 +350,8 @@ priv fn build_blood_test_cmd(
         env: .Some(env.clone()),
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: (timeout_secs + 5) * 1_000_000_000,
+        // The supervisor owns the deadline. An automatic hard kill can strand K2 workers.
+        timeout_ns: 0,
     }
 }
 
@@ -434,6 +437,28 @@ priv fn write_json_target(out_path: str, payload: str, json_stdout: bool) needs 
 /// Runs the complete mutation testing pipeline and returns `(report, exit_code)`.
 pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { Error }
+{
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    run_with_stop(config, run_context(config), stop)?
+}
+
+priv struct RunContext {
+    blood_bin: str
+    child_env: Vec<str>
+    temp_dir: str
+}
+
+priv fn run_context(cfg: RunConfig) -> RunContext needs { std.sys.Env, std.sys.Fs } {
+    RunContext {
+        blood_bin: resolve_blood_bin(cfg.blood_bin_override),
+        child_env: build_child_env(),
+        temp_dir: std.sys.temp_dir(),
+    }
+}
+
+priv fn run_with_stop(config: RunConfig, ctx: RunContext, stop: std.sync.Atomic<bool>) -> (MutationReport, u8)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
     fails { Error }
 {
     let cfg: RunConfig = config.clone()
@@ -532,6 +557,7 @@ pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
     }
 
     let t0_ns: u64 = std.perf.now_ns()
+    if stop.load(.Acquire) { fail Error.Io("test run cancelled") }
     if all_mutants.is_empty() {
         let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000
         let rep: MutationReport = build_report(repo_name, elapsed_ms, total_generated, [])
@@ -550,13 +576,13 @@ pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
         return (rep, 0u8)
     }
 
-    let blood_bin: str = resolve_blood_bin(cfg.blood_bin_override)
-    let child_env: Vec<str> = build_child_env()
+    let blood_bin: str = ctx.blood_bin
+    let child_env: Vec<str> = ctx.child_env
 
     // Create private (0700) temporary root BEFORE running any tests so we never pollute the source repo.
     let pid: u32 = std.sys.Process.pid()
     let stamp: u64 = std.perf.now_ns()
-    let tmp_root: str = join_path(std.sys.temp_dir(), "blood_mutants_${repo_name}_${pid}_${stamp}")
+    let tmp_root: str = join_path(ctx.temp_dir, "blood_mutants_${repo_name}_${pid}_${stamp}")
     std.sys.Fs.create_dir_mode(tmp_root, 448u32) catch {
         e => fail Error.Io("failed to create private temp root $tmp_root: $e")
     }
@@ -566,9 +592,12 @@ pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
         }
     }
 
-    let worker_count: u64 = if cfg.workers == 0 { 1 } else if cfg.workers > all_mutants.len() { all_mutants.len() } else { cfg.workers }
+    let limit = std.tasks.Tasks.width()
+    let requested = if cfg.workers == 0 { 1u64 } else if cfg.workers > limit { limit } else { cfg.workers }
+    let worker_count = if requested > all_mutants.len() { all_mutants.len() } else { requested }
     let worker_dirs: Vec<str> = Vec.with_capacity(worker_count)
     for w in 0..worker_count {
+        if stop.load(.Acquire) { fail Error.Io("test run cancelled") }
         let wd: str = join_path(tmp_root, "w$w")
         copy_repo_tree(repo_root, wd)?
         worker_dirs.push(wd)
@@ -578,16 +607,13 @@ pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
     //    If ANY unmodified worker sandbox fails baseline, abort with exit 2 (never fabricate kills!).
     let warm_timeout: u64 = if cfg.timeout_secs * 2 < 60 { 60 } else { cfg.timeout_secs * 2 }
     let warm_results: Vec<Result<(), Error>> = std.tasks.for_n_bounded(worker_count, worker_count, |w| -> Result<(), Error> {
-        try {
+        let result: Result<(), Error> = try {
             let wcmd: std.sys.Command = build_blood_test_cmd(blood_bin, worker_dirs[w], child_env, warm_timeout, cfg.engine, cfg.release)
-            let wout: std.sys.Output = std.sys.Process.run_status(wcmd) catch {
-                e => fail Error.BaselineFailed("worker $w failed to invoke '$blood_bin test': $e")
+            let wout: std.sys.Output = run_test(wcmd, warm_timeout, stop) catch {
+                e => fail Error.BaselineFailed("worker $w failed to invoke '$blood_bin test': ${format_error(e)}")
             }
-            let wok: bool = !wout.timed_out && match wout.status {
-                .Code { code } => code == 0u8
-                _ => false
-            }
-            let wstatus: MutantStatus = classify_test_output(wok, wout.timed_out, wout.stdout, wout.stderr)
+            let wok = wout.status is .Code { code: 0u8 }
+            let wstatus: MutantStatus = classify_test_output(wok, wout.stdout, wout.stderr)
             if !wok || wstatus != MutantStatus.Survived {
                 fail Error.BaselineFailed(
                     "unmodified worker $w baseline failed (check that tests pass inside isolated copies without out-of-tree fixtures or target/ files):\n${wout.stdout}\n${wout.stderr}",
@@ -595,6 +621,7 @@ pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
             }
             ()
         }
+        stop_on_error(result, stop)
     })
     for wr in warm_results {
         match wr {
@@ -603,6 +630,7 @@ pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
         }
     }
 
+    if stop.load(.Acquire) { fail Error.Io("test run cancelled") }
     let total_selected: u64 = all_mutants.len()
     let work_ch: std.sync.Channel<Mutant> = std.sync.Channel.new(0)
     for m in all_mutants {
@@ -624,33 +652,23 @@ pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
 
     // 2. Run mutants concurrently across verified warm worker sandboxes.
     let worker_results: Vec<Result<(), Error>> = std.tasks.for_n_bounded(worker_count, worker_count, |w| -> Result<(), Error> {
-        try {
+        let result: Result<(), Error> = try {
             let wd: str = worker_dirs[w]
-            loop {
+            while !stop.load(.Acquire) {
                 let m: Mutant = work_ch.recv() catch { std.sync.ChannelClosed => break }
                 let target_path: str = join_path(wd, m.rel_path)
                 let orig_text: str = lookup_source_content(sources, m.rel_path)
                 let mutated_text: str = apply_line_mutation(orig_text, m.line_no, m.mut_line)
                 write_fast(target_path, mutated_text)?
                 let cmd: std.sys.Command = build_blood_test_cmd(blood_bin, wd, child_env, cfg.timeout_secs, cfg.engine, cfg.release)
-                let status: MutantStatus = match try std.sys.Process.run_status(cmd) {
-                    .Ok(out) => {
-                        let ok: bool = match out.status {
-                            .Code { code } => code == 0u8
-                            _ => false
-                        }
-                        classify_test_output(ok, out.timed_out, out.stdout, out.stderr)
-                    }
-                    .Err(ioe) => {
-                        if ioe.kind == std.sys.IoKind.TimedOut {
-                            MutantStatus.Timeout
-                        } else {
-                            write_fast(target_path, orig_text)?
-                            fail Error.Io("failed to execute '$blood_bin test' for mutant #${m.id}: $ioe")
-                        }
-                    }
-                }
+                let test_result = try run_test(cmd, cfg.timeout_secs, stop)
                 write_fast(target_path, orig_text)?
+                let out = match test_result {
+                    .Ok(value) => value.clone()
+                    .Err(e) => fail Error.Io("mutant #${m.id} (${m.rel_path}:${m.line_no}): ${format_error(e)}")
+                }
+                let ok = out.status is .Code { code: 0u8 }
+                let status = classify_test_output(ok, out.stdout, out.stderr)
 
                 match status {
                     .Killed | .Timeout => { let _ = killed_cnt.fetch_add(1, std.sync.Ordering.Relaxed) }
@@ -674,6 +692,7 @@ pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
             }
             ()
         }
+        stop_on_error(result, stop)
     })
 
     std.sync.Channel.release(move work_ch)
@@ -684,6 +703,7 @@ pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
             .Err(e) => fail e.clone()
         }
     }
+    if stop.load(.Acquire) { fail Error.Io("test run cancelled") }
     if outcomes.len() != total_selected {
         fail Error.Io("internal accounting mismatch: expected $total_selected outcomes, got ${outcomes.len()}")
     }

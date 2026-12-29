@@ -70,14 +70,14 @@ blood build --release -o blood-mutants
 | `--diff [BASE_REF]` | *(off)* | Only mutate `.blood` lines added/modified vs `BASE_REF` (defaults to `HEAD` when given bare `--diff`; uses hardened `git diff --relative --no-ext-diff`) |
 | `--files SUBSTR...` | *(all)* | Substring filter(s) for relative `.blood` source paths |
 | `--categories LIST` | `GUARD,REL,EQ,LOGIC,BOOL,ARITH` | Comma-separated operator classes to generate |
-| `--workers N` | `6` | Parallel isolated warm worker sandboxes |
+| `--workers N` | `6` | Maximum parallel warm sandboxes, capped by the runtime pool width and selected mutant count |
 | `--json [PATH]` | *(off)* | Write structured JSON report (`--json report.json` or `--json -` / bare `--json` for stdout); works with `--list-only` |
 | `--out PATH` | *(off)* | Alias for `--json PATH` |
 | `--fail-under PCT` | *(off)* | Exit code `1` if exact unrounded kill rate (`killed / viable`) is `< PCT`, or if `viable == 0` unless `--allow-empty` is set |
 | `--allow-empty` | *(off)* | Exit `0` instead of `1` when `--fail-under` runs with `0` viable mutants |
 | `--max-mutants N` | `0` *(all)* | Deterministic Fisher-Yates random sample cap |
 | `--seed N` | `42` | Sampling seed used with `--max-mutants` |
-| `--timeout SEC` | `20` | Per-mutant test timeout in seconds (`1..=86400`; timeouts count as `KILLED`) |
+| `--timeout SEC` | `20` | Blood per-test timeout in seconds (`1..=86400`). The outer deadline is `SEC + 5` seconds per mutant. |
 | `--engine auto\|vm\|native` | `auto` | Blood test engine (`auto` omits `--engine`, `vm` passes `--engine vm`, `native` passes `--engine native`) |
 | `--release` | *(off)* | Pass `--release` (`-O3`) to `blood test` |
 | `--include-main` | *(off)* | Include `main.blood` (skipped by default) |
@@ -97,11 +97,19 @@ blood build --release -o blood-mutants
 - **`BOOL`** — Return literal flips (`return true` ↔ `return false`)
 - **`ARITH`** — Off-by-one integer mutations (`+ 1` → `+ 2`, `- 1` → `- 0`, plus `u64` suffixed forms)
 
+## Timeouts and cancellation
+
+Each sandbox runs `blood test --fail-fast` with `BLOOD_JOBS=1` and `BLOOD_NO_VERDICT_CACHE=1`. Set `--workers` to control concurrent sandboxes. The native pool also respects `BLOOD_THREADS`. Actual CPU usage depends on how much work each job performs.
+
+A per-test timeout reported by Blood with an executed, failed test counts as a kill. The outer deadline covers compilation and the entire suite. For baseline runs the inner limit is at least 60 seconds or twice the configured timeout, whichever is higher. The outer deadline adds five seconds in both phases. An outer timeout or interrupted launcher stops the run with exit code 2. No partial mutation score is written. Check the exit code before using a report from an existing path.
+
+On POSIX the CLI handles Ctrl-C, TERM and HUP. It stops scheduling work, sends TERM to active Blood launchers, allows up to two seconds for each to reap its native workers, then forces cleanup of the private launcher groups. Send TERM and allow time for cleanup before escalating in CI. A SIGKILL to the CLI or launcher bypasses cooperative shutdown and can still strand workers in separate groups.
+
 ## Exit Codes
 
 - `0` — Run succeeded (and satisfied exact `--fail-under`, if provided)
 - `1` — Exact kill rate strictly below `--fail-under`, or `0` viable mutants without `--allow-empty`
-- `2` — Invalid arguments, `git diff` failure, or unmodified worker baseline failed before mutation
+- `2` — Invalid arguments, `git diff` failure, failed baseline, cancellation, outer timeout or runner error
 
 ## Verification & Self-Mutation
 
