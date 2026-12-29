@@ -141,17 +141,23 @@ diff --git a/café.blood b/café.blood
 }
 
 test "classifier handles real Blood 0.0.26 refusals, kills, survives, and timeouts accurately" {
-    assert classify_test_output(false, true, "", "") == MutantStatus.Timeout
-    assert classify_test_output(false, false, "FAIL foo: timed out after 20s\nlisted=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", "") == MutantStatus.Timeout
-    assert classify_test_output(true, false, "ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", "") == MutantStatus.Survived
-    assert classify_test_output(true, false, "ok listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=0", "") == MutantStatus.Unviable
-    assert classify_test_output(false, false, "ok listed=0 picked=4 executed=4 passed=3 failed=1 skipped=0 refused=0", "") == MutantStatus.Killed
+    // A supervisor timeout must fail the run before the pure classifier is called.
+    assert classify_test_output(false, "timed out executed=1 failed=0 refused=0", "") == MutantStatus.Unviable
+    assert classify_test_output(false, "timed out executed=1", "") == MutantStatus.Unviable
+    assert classify_test_output(false, "compiler timed out", "") == MutantStatus.Unviable
+    assert classify_test_output(false, "timeout after 1s executed=0 failed=1 refused=0", "") == MutantStatus.Unviable
+    assert classify_test_output(false, "timeout after 1s executed=1 failed=1 refused=1", "") == MutantStatus.Unviable
+    assert classify_test_output(false, "timeout cases=1: case timed out after 1000 ms\nexecuted=1 failed=1 refused=0", "") == MutantStatus.Timeout
+    assert classify_test_output(false, "FAIL foo: timed out after 20s\nlisted=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", "") == MutantStatus.Timeout
+    assert classify_test_output(true, "ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", "") == MutantStatus.Survived
+    assert classify_test_output(true, "ok listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=0", "") == MutantStatus.Unviable
+    assert classify_test_output(false, "ok listed=0 picked=4 executed=4 passed=3 failed=1 skipped=0 refused=0", "") == MutantStatus.Killed
     // Real Blood 0.0.26 compiler refusal output (CRITICAL C1 regression!):
     let real_refusal: str = "query-v2 test scope=workspace\nrefused request: [load] rejected unbound_name: v (lib.blood) at lib.blood:2:28\nlisted=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=1\n"
-    assert classify_test_output(false, false, real_refusal, "") == MutantStatus.Unviable
-    assert classify_test_output(false, false, "", "[type] rejected type_mismatch\nerror: 1 definition(s) refused") == MutantStatus.Unviable
+    assert classify_test_output(false, real_refusal, "") == MutantStatus.Unviable
+    assert classify_test_output(false, "", "[type] rejected type_mismatch\nerror: 1 definition(s) refused") == MutantStatus.Unviable
     // Trap mid-test where executed > 0 and refused == 0:
-    assert classify_test_output(false, false, "listed=0 picked=2 executed=1 passed=0 failed=0 skipped=0 refused=0", "trap: integer_overflow") == MutantStatus.Killed
+    assert classify_test_output(false, "listed=0 picked=2 executed=1 passed=0 failed=0 skipped=0 refused=0", "trap: integer_overflow") == MutantStatus.Killed
 }
 
 test "report metrics, exact unrounded fail-under, empty viable -> None/null, and UTF-8 JSON encoding" {
@@ -282,6 +288,9 @@ test "CLI parser, file discovery filters, path helpers, sorting, and determinist
 
     // Verify build_blood_test_cmd emits exact engine & release flags
     let vm_cmd: std.sys.Command = build_blood_test_cmd("blood", ".", [], 20, TestEngine.Vm, false)
+    assert vm_cmd.timeout_ns == 0
+    assert watchdog_ns(20) == 25_000_000_000
+    assert watchdog_ns(86_400) == 86_405_000_000_000
     assert vm_cmd.args == ["test", "--fail-fast", "--timeout", "20", "--engine", "vm"]
     let rel_cmd: std.sys.Command = build_blood_test_cmd("blood", ".", [], 20, TestEngine.Native, true)
     assert rel_cmd.args == ["test", "--fail-fast", "--timeout", "20", "--release", "--engine", "native"]
@@ -332,7 +341,7 @@ test "seeded fuzz: scanner, diff parser, classifier, and UTF-8 JSON formatter pr
     }
     let muts: Vec<Mutant> = generate_mutants_for_file("fuzz.blood", s, CAT_ALL, 1, .None)
     let _ = parse_unified_diff_lines(s)
-    let _ = classify_test_output(t.pick(2) == 0, t.pick(2) == 0, s, s)
+    let _ = classify_test_output(t.pick(2) == 0, s, s)
     let outcomes: Vec<MutantOutcome> = []
     for m in muts {
         assert m.orig_line != m.mut_line

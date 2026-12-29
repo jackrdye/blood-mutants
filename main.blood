@@ -17,14 +17,14 @@ Options:
   --diff [BASE_REF]          Only mutate .blood lines changed vs git BASE_REF (default: HEAD)
   --files SUBSTR...          Substring filter(s) for relative .blood paths
   --categories LIST          Comma-separated: GUARD,REL,EQ,LOGIC,BOOL,ARITH (default: all)
-  --workers N                Parallel isolated worker sandboxes (default: 6)
+  --workers N                Max parallel sandboxes, capped at pool width (default: 6)
   --json [PATH]              Write JSON report to PATH (or stdout when omitted / '-')
   --out PATH                 Alias for --json PATH
   --fail-under PCT           Exit with code 1 if exact kill rate < PCT (e.g. 85 or 85.5)
   --allow-empty              Exit 0 instead of 1 when --fail-under runs on 0 viable mutants
   --max-mutants N            Deterministic random sample cap (0 = exhaustive)
   --seed N                   Sampling seed when --max-mutants > 0 (default: 42)
-  --timeout SEC              Per-mutant timeout in seconds, 1..=86400 (default: 20)
+  --timeout SEC              Per-test timeout, 1..=86400 (default: 20), outer limit SEC+5
   --engine auto|vm|native    Blood test engine (default: auto)
   --release                  Pass --release (-O3) to `blood test`
   --include-main             Also mutate main.blood
@@ -193,15 +193,59 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
             0u8
         }
         .Run(cfg) => {
-            provide { std.tasks.PoolTasks } {
-                match try execute_run(cfg) {
-                    .Ok((_, code)) => code
-                    .Err(e) => {
-                        std.sys.Stdio.eprintln("[blood-mutants] ERROR: ${format_error(e)}")
-                        2u8
-                    }
+            // Watch signals before starting pool threads. Only the owner reads
+            // the watcher. Workers see a shared cancellation flag.
+            if cfg.list_only || std.os.target() is .Windows {
+                provide { std.tasks.PoolTasks } {
+                    return cli_result(try execute_run(cfg))
                 }
             }
+            provide { std.sys.Signals.Live } {
+                let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("[blood-mutants] cannot monitor cancellation: $e")
+                        return 2u8
+                    }
+                }
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+                let ctx = run_context(cfg)
+                let code = provide { std.tasks.PoolTasks } {
+                    scope {
+                        let job = fork { cli_result(try run_with_stop(cfg, ctx, stop)) }
+                        while !job.is_finished() {
+                            let signal = std.sys.Signals.wait(watcher, .Some(50_000_000)) catch {
+                                e => {
+                                    std.sys.Stdio.eprintln("[blood-mutants] signal watcher failed: $e")
+                                    stop.store(true, .Release)
+                                    break
+                                }
+                            }
+                            if signal is .Some(_) {
+                                stop.store(true, .Release)
+                                break
+                            }
+                        }
+                        std.tasks.Task.join_ok(move job)
+                    }
+                }
+                std.sys.Signals.close(move watcher) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("[blood-mutants] cannot close signal watcher: $e")
+                        return 2u8
+                    }
+                }
+                if stop.load(.Acquire) { 2u8 } else { code }
+            }
+        }
+    }
+}
+
+priv fn cli_result(result: Result<(MutationReport, u8), Error>) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Ok((_, code)) => code
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[blood-mutants] ERROR: ${format_error(e)}")
+            2u8
         }
     }
 }

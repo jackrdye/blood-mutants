@@ -21,4 +21,11 @@ blood test --release --asan
 blood test --fuzz 5s
 ```
 
+Run the POSIX lifecycle regression suite with Python 3 and its standard library. The release binary itself requires no Python runtime.
+
+```sh
+blood build --release -o target/blood-mutants
+python3 tests/process_lifecycle.py
+```
+
 Contributions are dual-licensed under **`MIT OR Apache-2.0`**.
