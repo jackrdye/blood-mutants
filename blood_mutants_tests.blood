@@ -1,0 +1,349 @@
+namespace blood_mutants
+
+test "lexical mask skips comments, strings, triple strings, char literals, generics, and multiline inline test blocks" {
+    let src: str = """
+namespace demo
+pub fn one_liner(x: u64) -> u64 { x + 1 }
+pub fn check(x: u64, ch: u8) -> bool {
+    let v: Vec < u64 > = [x]
+    let s = "a == b && c < d" // x != y
+    let t = "ok"
+    if ch == '<' && x <= 10 { return true }
+    return false
+}
+test "inline test same line" {
+    if 1 < 2 && 3 == 3 {
+        assert check(1, '<')
+    }
+}
+test "inline test brace on next line"
+{
+    let y = one_liner(1) + 1
+    assert y == 3
+}
+"""
+    let muts: Vec<Mutant> = generate_mutants_for_file("sample.blood", src, CAT_ALL, 1, .None)
+    assert muts.len() >= 7
+    let saw_one_liner: bool = false
+    let saw_guard: bool = false
+    let saw_rel: bool = false
+    let saw_eq: bool = false
+    let saw_logic: bool = false
+    let saw_bool: bool = false
+    for m in muts {
+        // Only lines 2 (one_liner), 7, and 8 have executable non-test code — NOT line 4 (Vec < u64 >) or inline tests!
+        assert m.line_no == 2 || m.line_no == 7 || m.line_no == 8
+        if m.line_no == 2 { saw_one_liner = true }
+        match m.category {
+            .Guard => { saw_guard = true }
+            .Rel => { saw_rel = true }
+            .Eq => { saw_eq = true }
+            .Logic => { saw_logic = true }
+            .Bool => { saw_bool = true }
+            .Arith => {}
+        }
+    }
+    assert saw_one_liner && saw_guard && saw_rel && saw_eq && saw_logic && saw_bool
+
+    // Pattern-binding `if o is .Some(v)` must NOT generate an uncompilable `if false` guard!
+    let pat_src: str = "pub fn unwrap_or(o: Option<u64>) -> u64 {\n    if o is .Some(v) { return v }\n    0\n}\n"
+    let pat_muts: Vec<Mutant> = generate_mutants_for_file("pat.blood", pat_src, CAT_GUARD, 1, .None)
+    assert pat_muts.is_empty()
+
+    // Multi-line triple-quoted strings and escaped quotes/chars never emit bogus mutants
+    let triple_src: str = "pub fn f(x: u64) -> u64 {\n    let a = \"\\\" == \\\"\"\n    let b = '\\''\n    let c = \"\"\"\n    x == 1 && x < 2\n    \"\"\"\n    x + 1\n}\n"
+    let tmuts: Vec<Mutant> = generate_mutants_for_file("triple.blood", triple_src, CAT_ALL, 1, .None)
+    assert tmuts.len() == 1
+    assert tmuts[0].line_no == 7 && tmuts[0].category == Category.Arith && tmuts[0].mut_line == "    x + 2"
+}
+
+test "all 6 mutation categories, else-if and multiline guards, category parser, and line application" {
+    assert parse_categories("guard, rel , EQ,logic,Bool,arith")? == CAT_ALL
+    assert category_list_str(CAT_ALL) == "[ARITH, BOOL, EQ, GUARD, LOGIC, REL]"
+    assert category_list_str(CAT_GUARD | CAT_REL) == "[GUARD, REL]"
+    assert (try parse_categories("GUARD,BOGUS")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_categories(" , ")) is .Err(Error.InvalidArgs(_))
+
+    let src: str = """
+pub fn g(a: u64, b: u64) -> u64 fails { E } {
+    if a == 0 {
+        fail E.Zero
+    } else if a == 99 { return 99 }
+    if a != b || a >= 10 { return 0 }
+    if a > 1 && b < 5 { return 1 }
+    let x = a + 1u64
+    let y = b - 1u64
+    let z = x - 1
+    z + 1
+}
+"""
+    let muts: Vec<Mutant> = generate_mutants_for_file("g.blood", src, CAT_ALL, 10, .None)
+    assert muts[0].id == 10
+    assert muts[0].category == Category.Guard && muts[0].desc == "delete multiline fail/return guard"
+    assert muts[0].mut_line == "    if false {"
+    let saw_else_if_guard: bool = false
+    for m in muts {
+        if m.line_no == 4 && m.category == Category.Guard {
+            assert m.mut_line == "    } else if false { return 99 }"
+            saw_else_if_guard = true
+        }
+    }
+    assert saw_else_if_guard
+
+    // Applying a single-line mutation preserves all surrounding lines & CRLF/LF endings
+    let orig: str = "line1\r\n    if x == 0 { return 1 }\r\nline3\r\n"
+    let patched: str = apply_line_mutation(orig, 2, "    if x != 0 { return 1 }")
+    assert patched == "line1\r\n    if x != 0 { return 1 }\r\nline3\r\n"
+    let no_nl: str = "a\nb + 1"
+    assert apply_line_mutation(no_nl, 2, "b + 2") == "a\nb + 2"
+}
+
+test "unified git diff parser resets per file and handles deletions and non-ASCII paths" {
+    let diff: str = """
+diff --git a/deleted.blood b/deleted.blood
+--- a/deleted.blood
++++ /dev/null
+@@ -1,3 +0,0 @@
+-old
+diff --git a/lib.blood b/lib.blood
+--- a/lib.blood
++++ b/lib.blood
+@@ -2,0 +3,2 @@
++    if x == 0 { return false }
++    let y = x + 1
+@@ -10,1 +12,0 @@
+-removed
+diff --git a/unknown.blood b/unknown.blood
+--- a/unknown.blood
++++ "b/weird\\303\\251.blood"
+@@ -1,0 +7,1 @@
++    let z = 1 + 1
+diff --git a/café.blood b/café.blood
+--- a/café.blood
++++ b/café.blood
+@@ -1,0 +5,1 @@
++    let w = 2 + 1
+"""
+    let parsed: Vec<DiffFileLines> = parse_unified_diff_lines(diff)
+    assert parsed.len() == 2
+    assert parsed[0].rel_path == "lib.blood"
+    // Must NEVER contain line 7 from the skipped unrecognized header!
+    assert parsed[0].lines == [3, 4]
+    assert parsed[1].rel_path == "café.blood"
+    assert parsed[1].lines == [5]
+
+    let src: str = "pub fn f(x: u64) -> bool {\n    if x > 10 { return true }\n    if x == 0 { return false }\n    let y = x + 1\n    y > 0\n}\n"
+    let muts: Vec<Mutant> = generate_mutants_for_file("lib.blood", src, CAT_ALL, 1, .Some(parsed[0].lines.clone()))
+    assert muts.len() >= 4
+    for m in muts {
+        assert m.line_no == 3 || m.line_no == 4
+    }
+}
+
+test "classifier handles real Blood 0.0.26 refusals, kills, survives, and timeouts accurately" {
+    assert classify_test_output(false, true, "", "") == MutantStatus.Timeout
+    assert classify_test_output(false, false, "FAIL foo: timed out after 20s\nlisted=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", "") == MutantStatus.Timeout
+    assert classify_test_output(true, false, "ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", "") == MutantStatus.Survived
+    assert classify_test_output(true, false, "ok listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=0", "") == MutantStatus.Unviable
+    assert classify_test_output(false, false, "ok listed=0 picked=4 executed=4 passed=3 failed=1 skipped=0 refused=0", "") == MutantStatus.Killed
+    // Real Blood 0.0.26 compiler refusal output (CRITICAL C1 regression!):
+    let real_refusal: str = "query-v2 test scope=workspace\nrefused request: [load] rejected unbound_name: v (lib.blood) at lib.blood:2:28\nlisted=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=1\n"
+    assert classify_test_output(false, false, real_refusal, "") == MutantStatus.Unviable
+    assert classify_test_output(false, false, "", "[type] rejected type_mismatch\nerror: 1 definition(s) refused") == MutantStatus.Unviable
+    // Trap mid-test where executed > 0 and refused == 0:
+    assert classify_test_output(false, false, "listed=0 picked=2 executed=1 passed=0 failed=0 skipped=0 refused=0", "trap: integer_overflow") == MutantStatus.Killed
+}
+
+test "report metrics, exact unrounded fail-under, empty viable -> None/null, and UTF-8 JSON encoding" {
+    assert parse_pct_bp("0")? == 0
+    assert parse_pct_bp("85")? == 8500
+    assert parse_pct_bp("85.5")? == 8550
+    assert parse_pct_bp("92.33")? == 9233
+    assert parse_pct_bp("100")? == 10_000
+    assert parse_pct_bp("100.00")? == 10_000
+    assert (try parse_pct_bp("")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bp("101")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bp("100.01")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bp("999999999999999999.5")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bp("85.123")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bp("85..5")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bp(".5")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bp("5.")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_pct_bp("abc")) is .Err(Error.InvalidArgs(_))
+
+    // Exact unrounded ratio check: 2/3 = 66.666...% MUST fail --fail-under 66.67 and pass 66.66!
+    assert !meets_fail_under(2, 3, 6667)
+    assert meets_fail_under(2, 3, 6666)
+    assert !meets_fail_under(0, 0, 0)
+
+    // 0 viable -> None / N/A / JSON null
+    let empty_rep: MutationReport = build_report("empty", 10, 0, [])
+    assert empty_rep.kill_rate_bp.is_none()
+    assert contains_substr(format_human_report(empty_rep), "KILL RATE       : N/A")
+    assert contains_substr(format_json_report(empty_rep), "\"kill_rate_pct\": null")
+
+    assert format_bp_pct(0) == "0.00"
+    assert format_bp_pct(505) == "5.05"
+    assert format_bp_pct(510) == "5.10"
+    assert format_bp_pct(10_000) == "100.00"
+    assert format_ms_secs(1050) == "1.05"
+    assert format_ms_secs(1100) == "1.10"
+    assert format_ms_secs(12_345) == "12.35"
+
+    let m1: Mutant = Mutant { id: 1, rel_path: "a.blood", line_no: 10, category: Category.Rel, desc: "< -> <=", orig_line: "if x < 1", mut_line: "if x <= 1" }
+    let m2: Mutant = Mutant { id: 2, rel_path: "a.blood", line_no: 12, category: Category.Eq, desc: "== -> !=", orig_line: "let s = \"a\\b\t→\"", mut_line: "let s = \"a\\b\t→\" // !" }
+    let m3: Mutant = Mutant { id: 3, rel_path: "b.blood", line_no: 4, category: Category.Arith, desc: "+ 1 -> + 2", orig_line: "x + 1", mut_line: "x + 2" }
+    let m4: Mutant = Mutant { id: 4, rel_path: "b.blood", line_no: 8, category: Category.Guard, desc: "delete fail/return guard", orig_line: "if x == 0 { return }", mut_line: "if false { return }" }
+    let m5: Mutant = Mutant { id: 5, rel_path: "b.blood", line_no: 9, category: Category.Bool, desc: "return true -> false", orig_line: "return true", mut_line: "return false" }
+
+    let rep: MutationReport = build_report("demo", 2050, 10, [
+        MutantOutcome { mutant: m1, status: MutantStatus.Killed },
+        MutantOutcome { mutant: m2, status: MutantStatus.Survived },
+        MutantOutcome { mutant: m3, status: MutantStatus.Unviable },
+        MutantOutcome { mutant: m4, status: MutantStatus.Timeout },
+        MutantOutcome { mutant: m5, status: MutantStatus.Survived },
+    ])
+    assert rep.total_generated == 10 && rep.total_selected == 5
+    assert rep.viable == 4 && rep.killed == 2 && rep.timeouts == 1 && rep.survived == 2 && rep.unviable == 1
+    assert rep.kill_rate_bp == .Some(5000)
+    assert rep.per_file.len() == 2
+    assert rep.per_file[0].kill_rate_bp == .Some(5000)
+    assert rep.per_file[1].kill_rate_bp == .Some(5000)
+
+    let human: str = format_human_report(rep)
+    assert contains_substr(human, "Total generated : 10 (selected: 5)")
+    assert contains_substr(human, "KILL RATE       : 50.00%")
+    assert contains_substr(human, "SURVIVING MUTANTS:")
+
+    let js: str = format_json_report(rep)
+    assert contains_substr(js, "\"tool\": \"blood-mutants\"")
+    assert contains_substr(js, "\"total_generated\": 10")
+    assert contains_substr(js, "\"total_selected\": 5")
+    assert contains_substr(js, "\"kill_rate_pct\": 50.00")
+    assert contains_substr(js, "\\\"a\\\\b\\t→\\\"")
+    assert !contains_substr(js, "\\u0020")
+    assert contains_substr(js, "    },\n    \"b.blood\"")
+    assert !contains_substr(js, "    },\n  },")
+    assert contains_substr(js, "    },\n    {\n      \"id\": 5")
+    assert !contains_substr(js, "    },\n  ]")
+}
+
+test "CLI parser, file discovery filters, path helpers, sorting, and deterministic sampling" {
+    assert parse_cli_args(["--help"])? is .Help
+    assert parse_cli_args(["-h"])? is .Help
+    assert parse_cli_args(["--version"])? is .Version
+    assert (try parse_cli_args(["--bogus"])) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cli_args(["--workers", "0"])) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cli_args(["--timeout", "0"])) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cli_args(["--timeout", "18446744073709551615"])) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cli_args(["--engine", "jit"])) is .Err(Error.InvalidArgs(_))
+    assert (try parse_cli_args(["--files"])) is .Err(Error.InvalidArgs(_))
+
+    match parse_cli_args([
+        "--repo", "/tmp/pkg",
+        "--diff", "origin/main",
+        "--files", "ledger.blood", "wal.blood",
+        "--categories", "GUARD,REL",
+        "--workers", "8",
+        "--max-mutants", "50",
+        "--seed", "99",
+        "--timeout", "15",
+        "--engine", "native",
+        "--release",
+        "--include-main",
+        "--allow-empty",
+        "--blood-bin", "/usr/local/bin/blood",
+        "--json", "out.json",
+        "--fail-under", "85.5",
+        "--list-only",
+    ])? {
+        .Run(c) => {
+            assert c.repo_path == "/tmp/pkg"
+            assert c.diff_base == .Some("origin/main")
+            assert c.file_filters == ["ledger.blood", "wal.blood"]
+            assert c.cat_mask == (CAT_GUARD | CAT_REL)
+            assert c.workers == 8 && c.max_mutants == 50 && c.seed == 99 && c.timeout_secs == 15
+            assert c.engine == TestEngine.Native && c.release && c.include_main && c.allow_empty && c.list_only
+            assert c.blood_bin_override == .Some("/usr/local/bin/blood")
+            assert c.json_out == .Some("out.json")
+            assert c.fail_under_bp == .Some(8550)
+        }
+        _ => assert false
+    }
+
+    match parse_cli_args(["--diff", "--json", "--engine", "vm"])? {
+        .Run(c) => {
+            assert c.diff_base == .Some("HEAD")
+            assert c.json_out == .Some("-")
+            assert c.engine == TestEngine.Vm
+        }
+        _ => assert false
+    }
+
+    // Verify build_blood_test_cmd emits exact engine & release flags
+    let vm_cmd: std.sys.Command = build_blood_test_cmd("blood", ".", [], 20, TestEngine.Vm, false)
+    assert vm_cmd.args == ["test", "--fail-fast", "--timeout", "20", "--engine", "vm"]
+    let rel_cmd: std.sys.Command = build_blood_test_cmd("blood", ".", [], 20, TestEngine.Native, true)
+    assert rel_cmd.args == ["test", "--fail-fast", "--timeout", "20", "--release", "--engine", "native"]
+
+    // File inclusion rules, path helpers & deterministic string sorting
+    assert should_include_blood_file("ledger.blood", false)
+    assert !should_include_blood_file("package.blood", false)
+    assert !should_include_blood_file("workspace.blood", false)
+    assert !should_include_blood_file("ledger_tests.blood", false)
+    assert !should_include_blood_file("bench_tests.blood", false)
+    assert !should_include_blood_file("main.blood", false)
+    assert should_include_blood_file("main.blood", true)
+    assert !should_include_blood_file("README.md", true)
+
+    assert join_path("/a/b", "c.blood") == "/a/b/c.blood"
+    assert join_path("/a/b/", "c.blood") == "/a/b/c.blood"
+    assert join_path(".", "c.blood") == "c.blood"
+    assert path_basename("/a/b/blood-ledger/") == "blood-ledger"
+    assert path_basename("/") == "root"
+    assert path_parent("/a/b/out.json") == .Some("/a/b")
+    assert path_parent("/out.json") == .Some("/")
+    assert path_parent("out.json") == .None
+
+    let names: Vec<str> = ["z.blood", "a.blood", "m.blood"]
+    sort_strs(mut names)
+    assert names == ["a.blood", "m.blood", "z.blood"]
+
+    // Deterministic sampling returns ascending IDs
+    let ms: Vec<Mutant> = []
+    for i in 1..21 {
+        ms.push(Mutant { id: i, rel_path: "a.blood", line_no: i, category: Category.Rel, desc: "", orig_line: "", mut_line: "" })
+    }
+    let s1: Vec<Mutant> = sample_mutants(ms, 5, 42)
+    let s2: Vec<Mutant> = sample_mutants(ms, 5, 42)
+    assert s1 == s2 && s1.len() == 5
+    for i in 1..s1.len() {
+        assert s1[i - 1].id < s1[i].id
+    }
+}
+
+test "seeded fuzz: scanner, diff parser, classifier, and UTF-8 JSON formatter preserve invariants" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(96)
+    let tokens: [str; 12] = ["if ", " == ", " <= ", " && ", " + 1", "return true", "test \"a\"\n{\n", "+++ b/é.blood\n@@ -1 +1,2 @@\n", "refused=1", "failed=0", "→", "\\\"\n"]
+    let s: str = ""
+    let steps: u64 = n % 16
+    for _ in 0..steps {
+        s.push(tokens[t.pick(12)])
+    }
+    let muts: Vec<Mutant> = generate_mutants_for_file("fuzz.blood", s, CAT_ALL, 1, .None)
+    let _ = parse_unified_diff_lines(s)
+    let _ = classify_test_output(t.pick(2) == 0, t.pick(2) == 0, s, s)
+    let outcomes: Vec<MutantOutcome> = []
+    for m in muts {
+        assert m.orig_line != m.mut_line
+        let patched: str = apply_line_mutation(s, m.line_no, m.mut_line)
+        assert patched != s
+        outcomes.push(MutantOutcome { mutant: m.clone(), status: MutantStatus.Survived })
+    }
+    let rep: MutationReport = build_report("fuzz", 10, muts.len(), outcomes)
+    assert rep.total_selected == muts.len()
+    let js: str = format_json_report(rep)
+    assert js.starts_with("{") && js.ends_with("}\n")
+    let _ = format_human_report(rep)
+    let _ = seed
+}

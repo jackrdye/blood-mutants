@@ -1,0 +1,729 @@
+namespace blood_mutants
+
+@derive(Eq, Show)
+pub struct SourceFile {
+    pub rel_path: str
+    pub content: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum TestEngine {
+    Auto
+    Vm
+    Native
+}
+
+@derive(Eq, Show)
+pub struct RunConfig {
+    pub repo_path: str
+    pub diff_base: Option<str>
+    pub file_filters: Vec<str>
+    pub cat_mask: u32
+    pub workers: u64
+    pub max_mutants: u64
+    pub seed: u64
+    pub timeout_secs: u64
+    pub engine: TestEngine
+    pub release: bool
+    pub include_main: bool
+    pub allow_empty: bool
+    pub blood_bin_override: Option<str>
+    pub json_out: Option<str>
+    pub fail_under_bp: Option<u64>
+    pub list_only: bool
+}
+
+priv fn join_path(base: str, leaf: str) -> str {
+    if base.is_empty() || base == "." {
+        return leaf.clone()
+    }
+    if base.ends_with("/") {
+        "$base$leaf"
+    } else {
+        "$base/$leaf"
+    }
+}
+
+priv fn path_basename(path: str) -> str {
+    let trimmed: str = path.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..(trimmed.len() - 1)].clone()
+    }
+    if trimmed == "/" || trimmed.is_empty() {
+        return "root"
+    }
+    let b: [u8] = trimmed
+    let last_slash: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            if idx + 1 < trimmed.len() {
+                trimmed[(idx + 1)..trimmed.len()].clone()
+            } else {
+                "root"
+            }
+        }
+        .None => trimmed.clone()
+    }
+}
+
+priv fn path_parent(path: str) -> Option<str> {
+    let b: [u8] = path
+    let last_slash: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(0) => .Some("/")
+        .Some(idx) => .Some(path[0..idx].clone())
+        .None => .None
+    }
+}
+
+priv fn write_fast(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate) catch {
+        e => fail Error.Io("open failed for $path: $e")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text) catch {
+        e => fail Error.Io("write failed for $path: $e")
+    }
+}
+
+priv fn resolve_blood_bin(override: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    match override {
+        .Some(p) => return p.clone()
+        .None => {}
+    }
+    match std.sys.Env.var("BLOOD_BIN") {
+        .Some(p) => {
+            if !p.is_empty() { return p }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            let candidate: str = join_path(home, ".blood/bin/blood")
+            let exists: bool = std.sys.Fs.exists(candidate) ?? false
+            if exists {
+                return candidate
+            }
+        }
+        .None => {}
+    }
+    "blood"
+}
+
+priv fn build_child_env() -> Vec<str> needs { std.sys.Env } {
+    let raw: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let env: Vec<str> = Vec.with_capacity(raw.len() + 1)
+    for entry in raw {
+        let k_res: Result<str, std.Malformed> = try std.text.from_utf8(std.bytes.Bytes.into_vec(entry.key.clone()))
+        let v_res: Result<str, std.Malformed> = try std.text.from_utf8(std.bytes.Bytes.into_vec(entry.value.clone()))
+        match (k_res, v_res) {
+            (.Ok(k), .Ok(v)) => {
+                if !k.is_empty() && k != "BLOOD_NO_VERDICT_CACHE" {
+                    env.push("$k=$v")
+                }
+            }
+            _ => {}
+        }
+    }
+    env.push("BLOOD_NO_VERDICT_CACHE=1")
+    env
+}
+
+priv fn matches_file_filters(rel_path: str, filters: [str]) -> bool {
+    if filters.is_empty() {
+        return true
+    }
+    for f in filters {
+        if contains_substr(rel_path, f) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn should_include_blood_file(name: str, include_main: bool) -> bool {
+    if !name.ends_with(".blood") {
+        return false
+    }
+    if name == "package.blood" || name == "workspace.blood" {
+        return false
+    }
+    if name.ends_with("_tests.blood") || name == "bench_tests.blood" {
+        return false
+    }
+    if name == "main.blood" && !include_main {
+        return false
+    }
+    true
+}
+
+priv fn str_less_than(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    ab.len() < bb.len()
+}
+
+priv fn sort_strs(mut items: Vec<str>) {
+    let n: u64 = items.len()
+    for i in 1..n {
+        let key: str = items[i].clone()
+        let j: u64 = i
+        while j > 0 && str_less_than(key, items[j - 1]) {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = key
+    }
+}
+
+priv fn walk_blood_files(
+    repo_root: str,
+    rel_dir: str,
+    filters: [str],
+    include_main: bool,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { Error } {
+    let full_dir: str = if rel_dir.is_empty() { repo_root.clone() } else { join_path(repo_root, rel_dir) }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(full_dir) catch {
+        e => fail Error.Io("list failed for $full_dir: $e")
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") || entry.name == "target" {
+            continue
+        }
+        let child_rel: str = if rel_dir.is_empty() { entry.name.clone() } else { join_path(rel_dir, entry.name) }
+        match entry.kind {
+            .Dir => {
+                walk_blood_files(repo_root, child_rel, filters, include_main, mut out)?
+            }
+            .File => {
+                if should_include_blood_file(entry.name, include_main) && matches_file_filters(child_rel, filters) {
+                    out.push(child_rel)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Copies a Blood package/workspace tree into an isolated private worker sandbox,
+/// skipping hidden dotfiles/dirs (`.git`, `.blood-db`, `.env`, etc.), `target`, and symlinks.
+priv fn copy_repo_tree(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        e => fail Error.Io("mkdir failed for $dst_dir: $e")
+    }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(src_dir) catch {
+        e => fail Error.Io("list failed for $src_dir: $e")
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") || entry.name == "target" {
+            continue
+        }
+        let src_path: str = join_path(src_dir, entry.name)
+        let dst_path: str = join_path(dst_dir, entry.name)
+        match entry.kind {
+            .Dir => {
+                copy_repo_tree(src_path, dst_path)?
+            }
+            .File => {
+                let bytes: Vec<u8> = std.sys.Fs.read(src_path) catch {
+                    e => fail Error.Io("read failed for $src_path: $e")
+                }
+                let fd: std.os.Fd = std.sys.Fs.open(dst_path, std.sys.OpenHow.Truncate) catch {
+                    e => fail Error.Io("create failed for $dst_path: $e")
+                }
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, bytes) catch {
+                    e => fail Error.Io("copy write failed for $dst_path: $e")
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collects changed `.blood` lines relative to `repo_root` via hardened `git diff`.
+/// Disables external diff drivers, textconv, ANSI color, path quoting, and custom prefixes.
+priv fn collect_git_diff(repo_root: str, base_ref: str) -> Vec<DiffFileLines> needs { std.sys.Process } fails { Error } {
+    if base_ref.is_empty() || base_ref.starts_with("-") {
+        fail Error.InvalidArgs("invalid --diff ref: '$base_ref'")
+    }
+    let cmd: std.sys.Command = std.sys.Command {
+        program: "git",
+        args: [
+            "-C", repo_root.clone(),
+            "-c", "core.quotePath=false",
+            "diff",
+            "--relative",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U0",
+            base_ref.clone(),
+            "--",
+            "*.blood",
+        ],
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 30_000_000_000,
+    }
+    let out: std.sys.Output = std.sys.Process.run_status(cmd) catch {
+        e => fail Error.GitDiffFailed("failed to invoke git diff: $e")
+    }
+    let ok: bool = !out.timed_out && match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !ok {
+        fail Error.GitDiffFailed("git diff failed for ref '$base_ref': ${out.stderr.trim()}")
+    }
+    parse_unified_diff_lines(out.stdout)
+}
+
+priv fn lookup_diff_lines(diffs: [DiffFileLines], rel_path: str) -> Option<Vec<u64>> {
+    for d in diffs {
+        if d.rel_path == rel_path {
+            return .Some(d.lines.clone())
+        }
+    }
+    .None
+}
+
+priv fn lookup_source_content(sources: [SourceFile], rel_path: str) -> str {
+    for s in sources {
+        if s.rel_path == rel_path {
+            return s.content.clone()
+        }
+    }
+    ""
+}
+
+priv fn build_blood_test_cmd(
+    blood_bin: str,
+    cwd: str,
+    env: Vec<str>,
+    timeout_secs: u64,
+    engine: TestEngine,
+    release: bool,
+) -> std.sys.Command {
+    let args: Vec<str> = ["test", "--fail-fast", "--timeout", "$timeout_secs"]
+    if release {
+        args.push("--release")
+    }
+    match engine {
+        .Auto => {}
+        .Vm => {
+            args.push("--engine")
+            args.push("vm")
+        }
+        .Native => {
+            args.push("--engine")
+            args.push("native")
+        }
+    }
+    std.sys.Command {
+        program: blood_bin.clone(),
+        args,
+        cwd: cwd.clone(),
+        env: .Some(env.clone()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: (timeout_secs + 5) * 1_000_000_000,
+    }
+}
+
+/// Deterministic Fisher-Yates sampling of `k` mutants preserving ascending `id` order.
+@overflow(wrap)
+priv fn sample_mutants(mutants: Vec<Mutant>, k: u64, seed: u64) -> Vec<Mutant> {
+    if k == 0 || mutants.len() <= k {
+        return mutants.clone()
+    }
+    let pool: Vec<Mutant> = mutants.clone()
+    let state: u64 = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }
+    for i in 0..k {
+        state = state + 0x9E37_79B9_7F4A_7C15
+        let z: u64 = state
+        z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+        z = z ^ (z >> 31)
+        let rem: u64 = pool.len() - i
+        let j: u64 = i + (z % rem)
+        let tmp: Mutant = pool[i].clone()
+        pool[i] = pool[j].clone()
+        pool[j] = tmp
+    }
+    let chosen: Vec<Mutant> = Vec.with_capacity(k)
+    for i in 0..k {
+        chosen.push(pool[i].clone())
+    }
+    sort_mutants_by_id(mut chosen)
+    chosen
+}
+
+priv fn sort_mutants_by_id(mut items: Vec<Mutant>) {
+    let n: u64 = items.len()
+    for i in 1..n {
+        let key: Mutant = items[i].clone()
+        let j: u64 = i
+        while j > 0 && items[j - 1].id > key.id {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = key
+    }
+}
+
+priv fn sort_outcomes_by_id(mut items: Vec<MutantOutcome>) {
+    let n: u64 = items.len()
+    for i in 1..n {
+        let key: MutantOutcome = items[i].clone()
+        let j: u64 = i
+        while j > 0 && items[j - 1].mutant.id > key.mutant.id {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = key
+    }
+}
+
+priv fn log_line(to_stderr: bool, msg: str) needs { std.sys.Stdio } {
+    if to_stderr {
+        std.sys.Stdio.eprintln(msg)
+    } else {
+        std.sys.Stdio.write_out("$msg\n") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(msg) }
+    }
+}
+
+priv fn write_json_target(out_path: str, payload: str, json_stdout: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if out_path == "-" {
+        std.sys.Stdio.write_out(payload) catch { e => fail Error.Io("$e") }
+    } else {
+        match path_parent(out_path) {
+            .Some(parent) => {
+                if !parent.is_empty() && parent != "." {
+                    std.sys.Fs.make_dir_all(parent) catch { e => fail Error.Io("$e") }
+                }
+            }
+            .None => {}
+        }
+        write_fast(out_path, payload)?
+        log_line(json_stdout, "\nSaved JSON report -> $out_path")
+    }
+}
+
+/// Runs the complete mutation testing pipeline and returns `(report, exit_code)`.
+pub fn execute_run(config: RunConfig) -> (MutationReport, u8)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { Error }
+{
+    let cfg: RunConfig = config.clone()
+    if cfg.timeout_secs == 0 || cfg.timeout_secs > 86_400 {
+        fail Error.InvalidArgs("--timeout must be in 1..=86400 seconds")
+    }
+
+    let repo_root: str = std.sys.Fs.resolve(cfg.repo_path) catch {
+        e => fail Error.InvalidArgs("repo path does not exist (${cfg.repo_path}): $e")
+    }
+    let st: std.sys.Stat = std.sys.Fs.stat(repo_root) catch {
+        e => fail Error.InvalidArgs("cannot stat repo path ($repo_root): $e")
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        fail Error.InvalidArgs("repo path is not a directory: $repo_root")
+    }
+    let repo_name: str = path_basename(repo_root)
+
+    let diff_files: Option<Vec<DiffFileLines>> = match cfg.diff_base {
+        .Some(ref_name) => .Some(collect_git_diff(repo_root, ref_name)?)
+        .None => .None
+    }
+
+    let rel_paths: Vec<str> = []
+    walk_blood_files(repo_root, "", cfg.file_filters, cfg.include_main, mut rel_paths)?
+    sort_strs(mut rel_paths)
+
+    let sources: Vec<SourceFile> = []
+    let all_mutants: Vec<Mutant> = []
+    let mid: u64 = 1
+
+    for rel in rel_paths {
+        let allowed: Option<Vec<u64>> = match diff_files {
+            .Some(diffs) => {
+                match lookup_diff_lines(diffs, rel) {
+                    .Some(ls) => {
+                        if ls.is_empty() { continue }
+                        .Some(ls)
+                    }
+                    .None => continue
+                }
+            }
+            .None => .None
+        }
+        let full_path: str = join_path(repo_root, rel)
+        let content: str = std.sys.Fs.read_text(full_path) catch {
+            std.sys.IoError { .. } => fail Error.Io("failed to read $full_path")
+            std.Malformed { .. } => fail Error.Io("non-UTF-8 source file $full_path")
+        }
+        sources.push(SourceFile { rel_path: rel.clone(), content: content.clone() })
+        let ms: Vec<Mutant> = generate_mutants_for_file(rel, content, cfg.cat_mask, mid, allowed)
+        mid += ms.len()
+        for m in ms {
+            all_mutants.push(m.clone())
+        }
+    }
+
+    let total_generated: u64 = all_mutants.len()
+    let json_stdout: bool = match cfg.json_out {
+        .Some(p) => p == "-"
+        .None => false
+    }
+    let diff_note: str = match cfg.diff_base {
+        .Some(r) => " diff=$r"
+        .None => ""
+    }
+    log_line(
+        json_stdout,
+        "[blood-mutants] repo=$repo_name files=${sources.len()} generated=$total_generated categories=${category_list_str(cfg.cat_mask)}$diff_note",
+    )
+
+    // Apply sampling BEFORE `--list-only` so `--list-only --max-mutants N` previews the exact sample!
+    if cfg.max_mutants > 0 && all_mutants.len() > cfg.max_mutants {
+        all_mutants = sample_mutants(all_mutants, cfg.max_mutants, cfg.seed)
+        log_line(json_stdout, "[blood-mutants] sampled ${all_mutants.len()} mutants (seed=${cfg.seed})")
+    }
+
+    if cfg.list_only {
+        if !json_stdout {
+            for m in all_mutants {
+                log_line(
+                    false,
+                    "  #${m.id} [${category_name(m.category)}] ${m.rel_path}:${m.line_no} (${m.desc}): ${m.orig_line.trim()}  ==>  ${m.mut_line.trim()}",
+                )
+            }
+        }
+        match cfg.json_out {
+            .Some(out_path) => {
+                let payload: str = format_json_list(repo_name, total_generated, all_mutants)
+                write_json_target(out_path, payload, json_stdout)?
+            }
+            .None => {}
+        }
+        let empty_rep: MutationReport = build_report(repo_name, 0, total_generated, [])
+        return (empty_rep, 0u8)
+    }
+
+    let t0_ns: u64 = std.perf.now_ns()
+    if all_mutants.is_empty() {
+        let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000
+        let rep: MutationReport = build_report(repo_name, elapsed_ms, total_generated, [])
+        emit_outputs(cfg, rep, json_stdout)?
+        match cfg.fail_under_bp {
+            .Some(min_bp) => {
+                if !cfg.allow_empty {
+                    std.sys.Stdio.eprintln(
+                        "[blood-mutants] FAIL: 0 viable mutants selected (cannot verify --fail-under ${format_bp_pct(min_bp)}%; pass --allow-empty to permit empty runs)",
+                    )
+                    return (rep, 1u8)
+                }
+            }
+            .None => {}
+        }
+        return (rep, 0u8)
+    }
+
+    let blood_bin: str = resolve_blood_bin(cfg.blood_bin_override)
+    let child_env: Vec<str> = build_child_env()
+
+    // Create private (0700) temporary root BEFORE running any tests so we never pollute the source repo.
+    let pid: u32 = std.sys.Process.pid()
+    let stamp: u64 = std.perf.now_ns()
+    let tmp_root: str = join_path(std.sys.temp_dir(), "blood_mutants_${repo_name}_${pid}_${stamp}")
+    std.sys.Fs.create_dir_mode(tmp_root, 448u32) catch {
+        e => fail Error.Io("failed to create private temp root $tmp_root: $e")
+    }
+    defer {
+        std.sys.Fs.remove_tree(tmp_root) catch {
+            e => std.sys.Stdio.eprintln("[blood-mutants] warning: failed to remove temp dir $tmp_root: $e")
+        }
+    }
+
+    let worker_count: u64 = if cfg.workers == 0 { 1 } else if cfg.workers > all_mutants.len() { all_mutants.len() } else { cfg.workers }
+    let worker_dirs: Vec<str> = Vec.with_capacity(worker_count)
+    for w in 0..worker_count {
+        let wd: str = join_path(tmp_root, "w$w")
+        copy_repo_tree(repo_root, wd)?
+        worker_dirs.push(wd)
+    }
+
+    // 1. Validate & warm EVERY worker sandbox baseline in parallel (cold-build budget >= 60s).
+    //    If ANY unmodified worker sandbox fails baseline, abort with exit 2 (never fabricate kills!).
+    let warm_timeout: u64 = if cfg.timeout_secs * 2 < 60 { 60 } else { cfg.timeout_secs * 2 }
+    let warm_results: Vec<Result<(), Error>> = std.tasks.for_n_bounded(worker_count, worker_count, |w| -> Result<(), Error> {
+        try {
+            let wcmd: std.sys.Command = build_blood_test_cmd(blood_bin, worker_dirs[w], child_env, warm_timeout, cfg.engine, cfg.release)
+            let wout: std.sys.Output = std.sys.Process.run_status(wcmd) catch {
+                e => fail Error.BaselineFailed("worker $w failed to invoke '$blood_bin test': $e")
+            }
+            let wok: bool = !wout.timed_out && match wout.status {
+                .Code { code } => code == 0u8
+                _ => false
+            }
+            let wstatus: MutantStatus = classify_test_output(wok, wout.timed_out, wout.stdout, wout.stderr)
+            if !wok || wstatus != MutantStatus.Survived {
+                fail Error.BaselineFailed(
+                    "unmodified worker $w baseline failed (check that tests pass inside isolated copies without out-of-tree fixtures or target/ files):\n${wout.stdout}\n${wout.stderr}",
+                )
+            }
+            ()
+        }
+    })
+    for wr in warm_results {
+        match wr {
+            .Ok(_) => {}
+            .Err(e) => fail e.clone()
+        }
+    }
+
+    let total_selected: u64 = all_mutants.len()
+    let work_ch: std.sync.Channel<Mutant> = std.sync.Channel.new(0)
+    for m in all_mutants {
+        match work_ch.try_send(m.clone()) {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sync.Channel.release(move work_ch)
+                fail Error.Io("failed to enqueue mutant into work channel")
+            }
+        }
+    }
+    std.sync.Channel.close(work_ch)
+
+    let outcomes_mu: std.sync.Mutex<Vec<MutantOutcome>> = std.sync.Mutex.new(Vec.with_capacity(total_selected))
+    let done_cnt: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let killed_cnt: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let surv_cnt: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let unv_cnt: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    // 2. Run mutants concurrently across verified warm worker sandboxes.
+    let worker_results: Vec<Result<(), Error>> = std.tasks.for_n_bounded(worker_count, worker_count, |w| -> Result<(), Error> {
+        try {
+            let wd: str = worker_dirs[w]
+            loop {
+                let m: Mutant = work_ch.recv() catch { std.sync.ChannelClosed => break }
+                let target_path: str = join_path(wd, m.rel_path)
+                let orig_text: str = lookup_source_content(sources, m.rel_path)
+                let mutated_text: str = apply_line_mutation(orig_text, m.line_no, m.mut_line)
+                write_fast(target_path, mutated_text)?
+                let cmd: std.sys.Command = build_blood_test_cmd(blood_bin, wd, child_env, cfg.timeout_secs, cfg.engine, cfg.release)
+                let status: MutantStatus = match try std.sys.Process.run_status(cmd) {
+                    .Ok(out) => {
+                        let ok: bool = match out.status {
+                            .Code { code } => code == 0u8
+                            _ => false
+                        }
+                        classify_test_output(ok, out.timed_out, out.stdout, out.stderr)
+                    }
+                    .Err(ioe) => {
+                        if ioe.kind == std.sys.IoKind.TimedOut {
+                            MutantStatus.Timeout
+                        } else {
+                            write_fast(target_path, orig_text)?
+                            fail Error.Io("failed to execute '$blood_bin test' for mutant #${m.id}: $ioe")
+                        }
+                    }
+                }
+                write_fast(target_path, orig_text)?
+
+                match status {
+                    .Killed | .Timeout => { let _ = killed_cnt.fetch_add(1, std.sync.Ordering.Relaxed) }
+                    .Survived => { let _ = surv_cnt.fetch_add(1, std.sync.Ordering.Relaxed) }
+                    .Unviable => { let _ = unv_cnt.fetch_add(1, std.sync.Ordering.Relaxed) }
+                }
+                outcomes_mu.with { mut v => v.push(MutantOutcome { mutant: m, status }) }
+                let prev_done: u64 = done_cnt.fetch_add(1, std.sync.Ordering.Relaxed)
+                let now_done: u64 = prev_done + 1
+                if now_done % 25 == 0 || now_done == total_selected {
+                    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000
+                    let k: u64 = killed_cnt.load(std.sync.Ordering.Relaxed)
+                    let s: u64 = surv_cnt.load(std.sync.Ordering.Relaxed)
+                    let u: u64 = unv_cnt.load(std.sync.Ordering.Relaxed)
+                    let rate_s: str = format_opt_bp_pct(compute_rate_bp(k, k + s))
+                    log_line(
+                        json_stdout,
+                        "  progress $now_done/$total_selected (${format_ms_secs(elapsed_ms)}s) | killed=$k survived=$s unviable=$u | kill_rate=$rate_s",
+                    )
+                }
+            }
+            ()
+        }
+    })
+
+    std.sync.Channel.release(move work_ch)
+    let outcomes: Vec<MutantOutcome> = std.sync.Mutex.into_inner(move outcomes_mu)
+    for wr in worker_results {
+        match wr {
+            .Ok(_) => {}
+            .Err(e) => fail e.clone()
+        }
+    }
+    if outcomes.len() != total_selected {
+        fail Error.Io("internal accounting mismatch: expected $total_selected outcomes, got ${outcomes.len()}")
+    }
+    sort_outcomes_by_id(mut outcomes)
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000
+    let rep: MutationReport = build_report(repo_name, elapsed_ms, total_generated, outcomes)
+    emit_outputs(cfg, rep, json_stdout)?
+
+    match cfg.fail_under_bp {
+        .Some(min_bp) => {
+            if rep.viable == 0 {
+                if !cfg.allow_empty {
+                    std.sys.Stdio.eprintln(
+                        "[blood-mutants] FAIL: 0 viable mutants (${rep.unviable} unviable); cannot satisfy --fail-under ${format_bp_pct(min_bp)}%",
+                    )
+                    return (rep, 1u8)
+                }
+            } else if !meets_fail_under(rep.killed, rep.viable, min_bp) {
+                std.sys.Stdio.eprintln(
+                    "[blood-mutants] FAIL: kill rate ${format_opt_bp_pct(rep.kill_rate_bp)} (${rep.killed}/${rep.viable}) < --fail-under ${format_bp_pct(min_bp)}%",
+                )
+                return (rep, 1u8)
+            }
+        }
+        .None => {}
+    }
+    (rep, 0u8)
+}
+
+priv fn emit_outputs(cfg: RunConfig, rep: MutationReport, json_stdout: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if !json_stdout {
+        let human: str = format_human_report(rep)
+        std.sys.Stdio.write_out(human) catch { e => fail Error.Io("$e") }
+    }
+    match cfg.json_out {
+        .Some(out_path) => {
+            let payload: str = format_json_report(rep)
+            write_json_target(out_path, payload, json_stdout)?
+        }
+        .None => {}
+    }
+}

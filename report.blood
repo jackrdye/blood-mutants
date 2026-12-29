@@ -1,0 +1,380 @@
+namespace blood_mutants
+
+/// Per-file aggregated mutation metrics (`kill_rate_bp = .None` when `viable == 0`).
+@derive(Eq, Show)
+pub struct FileReport {
+    pub rel_path: str
+    pub killed: u64
+    pub survived: u64
+    pub unviable: u64
+    pub viable: u64
+    pub kill_rate_bp: Option<u64>
+}
+
+/// Complete mutation run summary.
+@derive(Eq, Show)
+pub struct MutationReport {
+    pub repo: str
+    pub elapsed_ms: u64
+    pub total_generated: u64
+    pub total_selected: u64
+    pub viable: u64
+    pub killed: u64
+    pub timeouts: u64
+    pub survived: u64
+    pub unviable: u64
+    pub kill_rate_bp: Option<u64>
+    pub per_file: Vec<FileReport>
+    pub survivors: Vec<Mutant>
+}
+
+/// Computes rounded basis points (`0..=10000`) from `killed / viable`, or `.None` when `viable == 0`.
+priv fn compute_rate_bp(killed: u64, viable: u64) -> Option<u64> {
+    if viable == 0 {
+        return .None
+    }
+    .Some((killed * 10_000 + viable / 2) / viable)
+}
+
+/// Exact unrounded threshold check: returns `true` iff `viable > 0` and `killed / viable >= min_bp / 10_000`.
+priv fn meets_fail_under(killed: u64, viable: u64, min_bp: u64) -> bool {
+    if viable == 0 {
+        return false
+    }
+    killed * 10_000 >= min_bp * viable
+}
+
+/// Formats integer basis points `bp` (`0..=10000`) as `"XX.YY"`.
+priv fn format_bp_pct(bp: u64) -> str {
+    let whole: u64 = bp / 100
+    let frac: u64 = bp % 100
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn format_opt_bp_pct(bp: Option<u64>) -> str {
+    match bp {
+        .Some(v) => "${format_bp_pct(v)}%"
+        .None => "N/A"
+    }
+}
+
+/// Formats `ms` milliseconds as `"S.CC"` seconds.
+priv fn format_ms_secs(ms: u64) -> str {
+    let centis: u64 = (ms + 5) / 10
+    let secs: u64 = centis / 100
+    let rem: u64 = centis % 100
+    if rem < 10 {
+        "$secs.0$rem"
+    } else {
+        "$secs.$rem"
+    }
+}
+
+/// Parses a decimal percentage string (e.g. `"85"`, `"85.5"`, `"92.33"`) into basis points (`0..=10000`).
+pub fn parse_pct_bp(raw: str) -> u64 fails { Error } {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        fail Error.InvalidArgs("empty --fail-under percentage")
+    }
+    let b: [u8] = s
+    let dot: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == '.' {
+            if dot.is_some() {
+                fail Error.InvalidArgs("invalid --fail-under percentage: $raw")
+            }
+            dot = .Some(i)
+        } else if b[i] < '0' || b[i] > '9' {
+            fail Error.InvalidArgs("invalid --fail-under percentage: $raw")
+        }
+    }
+    let bp: u64 = match dot {
+        .None => {
+            let w: u64 = std.num.parse_u64(s) catch { _ => fail Error.InvalidArgs("invalid --fail-under: $raw") }
+            if w > 100 { fail Error.InvalidArgs("--fail-under must be in 0..=100") }
+            w * 100
+        }
+        .Some(d) => {
+            let whole_s: str = s[0..d]
+            let frac_s: str = s[(d + 1)..b.len()]
+            if whole_s.is_empty() || frac_s.is_empty() || frac_s.len() > 2 {
+                fail Error.InvalidArgs("invalid --fail-under precision (use up to 2 decimals): $raw")
+            }
+            let w: u64 = std.num.parse_u64(whole_s) catch { _ => fail Error.InvalidArgs("invalid --fail-under: $raw") }
+            if w > 100 {
+                fail Error.InvalidArgs("--fail-under must be in 0..=100")
+            }
+            let f: u64 = std.num.parse_u64(frac_s) catch { _ => fail Error.InvalidArgs("invalid --fail-under: $raw") }
+            let f_scaled: u64 = if frac_s.len() == 1 { f * 10 } else { f }
+            let total: u64 = w * 100 + f_scaled
+            if total > 10_000 {
+                fail Error.InvalidArgs("--fail-under must be in 0..=100")
+            }
+            total
+        }
+    }
+    bp
+}
+
+/// Aggregates outcomes into a deterministic `MutationReport`.
+pub fn build_report(
+    repo: str,
+    elapsed_ms: u64,
+    total_generated: u64,
+    outcomes: [MutantOutcome],
+) -> MutationReport {
+    let killed: u64 = 0
+    let timeouts: u64 = 0
+    let survived_cnt: u64 = 0
+    let unviable: u64 = 0
+    let survivors: Vec<Mutant> = []
+    let per_file: Vec<FileReport> = []
+
+    for o in outcomes {
+        let fidx: Option<u64> = .None
+        for i in 0..per_file.len() {
+            if per_file[i].rel_path == o.mutant.rel_path {
+                fidx = .Some(i)
+                break
+            }
+        }
+        let fi: u64 = match fidx {
+            .Some(i) => i
+            .None => {
+                per_file.push(FileReport {
+                    rel_path: o.mutant.rel_path.clone(),
+                    killed: 0,
+                    survived: 0,
+                    unviable: 0,
+                    viable: 0,
+                    kill_rate_bp: .None,
+                })
+                per_file.len() - 1
+            }
+        }
+        match o.status {
+            .Killed => {
+                killed += 1
+                per_file[fi].killed += 1
+                per_file[fi].viable += 1
+            }
+            .Timeout => {
+                killed += 1
+                timeouts += 1
+                per_file[fi].killed += 1
+                per_file[fi].viable += 1
+            }
+            .Survived => {
+                survived_cnt += 1
+                survivors.push(o.mutant.clone())
+                per_file[fi].survived += 1
+                per_file[fi].viable += 1
+            }
+            .Unviable => {
+                unviable += 1
+                per_file[fi].unviable += 1
+            }
+        }
+    }
+
+    for i in 0..per_file.len() {
+        per_file[i].kill_rate_bp = compute_rate_bp(per_file[i].killed, per_file[i].viable)
+    }
+
+    let viable: u64 = killed + survived_cnt
+    let kill_rate_bp: Option<u64> = compute_rate_bp(killed, viable)
+
+    MutationReport {
+        repo: repo.clone(),
+        elapsed_ms,
+        total_generated,
+        total_selected: outcomes.len(),
+        viable,
+        killed,
+        timeouts,
+        survived: survived_cnt,
+        unviable,
+        kill_rate_bp,
+        per_file,
+        survivors,
+    }
+}
+
+/// Formats a human-readable terminal report with every surviving mutant diff.
+pub fn format_human_report(rep: MutationReport) -> str {
+    let out: str = "\n========================================================================\n"
+    out.push("MUTATION REPORT: ${rep.repo} (${format_ms_secs(rep.elapsed_ms)}s)\n")
+    out.push("  Total generated : ${rep.total_generated} (selected: ${rep.total_selected})\n")
+    out.push("  Viable mutants  : ${rep.viable} (unviable/compile-err: ${rep.unviable})\n")
+    out.push("  Killed          : ${rep.killed} (including ${rep.timeouts} timeouts)\n")
+    out.push("  Survived        : ${rep.survived}\n")
+    out.push("  KILL RATE       : ${format_opt_bp_pct(rep.kill_rate_bp)}\n")
+    out.push("========================================================================\n")
+    if !rep.survivors.is_empty() {
+        out.push("\nSURVIVING MUTANTS:\n")
+        for m in rep.survivors {
+            out.push("  #${m.id} [${category_name(m.category)}] ${m.rel_path}:${m.line_no} (${m.desc})\n")
+            out.push("    - ${m.orig_line.trim()}\n")
+            out.push("    + ${m.mut_line.trim()}\n")
+        }
+    }
+    out
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    let b: [u8] = s
+    let hex: [u8; 16] = b"0123456789abcdef"
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 8)
+    buf.push_byte('"')
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '"' {
+            buf.push_byte('\\')
+            buf.push_byte('"')
+        } else if c == '\\' {
+            buf.push_byte('\\')
+            buf.push_byte('\\')
+        } else if c == '\n' {
+            buf.push_byte('\\')
+            buf.push_byte('n')
+        } else if c == '\r' {
+            buf.push_byte('\\')
+            buf.push_byte('r')
+        } else if c == '\t' {
+            buf.push_byte('\\')
+            buf.push_byte('t')
+        } else if c < 0x20u8 {
+            buf.push_byte('\\')
+            buf.push_byte('u')
+            buf.push_byte('0')
+            buf.push_byte('0')
+            buf.push_byte(hex[(c >> 4).to_u64()])
+            buf.push_byte(hex[(c & 0x0Fu8).to_u64()])
+        } else {
+            buf.push_byte(c)
+        }
+    }
+    buf.push_byte('"')
+    out.push(std.text.from_utf8(std.bytes.Bytes.into_vec(move buf)) ?? "\"\"")
+}
+
+priv fn push_json_opt_bp(mut out: str, bp: Option<u64>) {
+    match bp {
+        .Some(v) => out.push(format_bp_pct(v))
+        .None => out.push("null")
+    }
+}
+
+/// Encodes `MutationReport` as deterministic pretty-printed JSON.
+pub fn format_json_report(rep: MutationReport) -> str {
+    let out: str = "{\n"
+    out.push("  \"tool\": \"blood-mutants\",\n")
+    out.push("  \"version\": ")
+    push_json_str(mut out, VERSION)
+    out.push(",\n  \"repo\": ")
+    push_json_str(mut out, rep.repo)
+    out.push(",\n  \"elapsed_s\": ${format_ms_secs(rep.elapsed_ms)},\n")
+    out.push("  \"total_generated\": ${rep.total_generated},\n")
+    out.push("  \"total_selected\": ${rep.total_selected},\n")
+    out.push("  \"viable\": ${rep.viable},\n")
+    out.push("  \"killed\": ${rep.killed},\n")
+    out.push("  \"timeouts\": ${rep.timeouts},\n")
+    out.push("  \"survived\": ${rep.survived},\n")
+    out.push("  \"unviable\": ${rep.unviable},\n")
+    out.push("  \"kill_rate_pct\": ")
+    push_json_opt_bp(mut out, rep.kill_rate_bp)
+    out.push(",\n  \"per_file\": {")
+    if !rep.per_file.is_empty() {
+        out.push("\n")
+        for i in 0..rep.per_file.len() {
+            let pf: FileReport = rep.per_file[i]
+            out.push("    ")
+            push_json_str(mut out, pf.rel_path)
+            out.push(": {\n")
+            out.push("      \"killed\": ${pf.killed},\n")
+            out.push("      \"survived\": ${pf.survived},\n")
+            out.push("      \"unviable\": ${pf.unviable},\n")
+            out.push("      \"viable\": ${pf.viable},\n")
+            out.push("      \"kill_rate_pct\": ")
+            push_json_opt_bp(mut out, pf.kill_rate_bp)
+            out.push("\n    }")
+            if i + 1 < rep.per_file.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ")
+    }
+    out.push("},\n  \"survivors\": [")
+    if !rep.survivors.is_empty() {
+        out.push("\n")
+        for i in 0..rep.survivors.len() {
+            let m: Mutant = rep.survivors[i]
+            out.push("    {\n")
+            out.push("      \"id\": ${m.id},\n")
+            out.push("      \"rel_path\": ")
+            push_json_str(mut out, m.rel_path)
+            out.push(",\n      \"line_no\": ${m.line_no},\n")
+            out.push("      \"category\": ")
+            push_json_str(mut out, category_name(m.category))
+            out.push(",\n      \"desc\": ")
+            push_json_str(mut out, m.desc)
+            out.push(",\n      \"orig_line\": ")
+            push_json_str(mut out, m.orig_line)
+            out.push(",\n      \"mut_line\": ")
+            push_json_str(mut out, m.mut_line)
+            out.push("\n    }")
+            if i + 1 < rep.survivors.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ")
+    }
+    out.push("]\n}\n")
+    out
+}
+
+/// Encodes `--list-only --json` mutant preview as deterministic JSON.
+priv fn format_json_list(repo: str, total_generated: u64, selected: [Mutant]) -> str {
+    let out: str = "{\n"
+    out.push("  \"tool\": \"blood-mutants\",\n")
+    out.push("  \"version\": ")
+    push_json_str(mut out, VERSION)
+    out.push(",\n  \"repo\": ")
+    push_json_str(mut out, repo)
+    out.push(",\n  \"total_generated\": $total_generated,\n")
+    out.push("  \"total_selected\": ${selected.len()},\n")
+    out.push("  \"mutants\": [")
+    if !selected.is_empty() {
+        out.push("\n")
+        for i in 0..selected.len() {
+            let m: Mutant = selected[i]
+            out.push("    {\n")
+            out.push("      \"id\": ${m.id},\n")
+            out.push("      \"rel_path\": ")
+            push_json_str(mut out, m.rel_path)
+            out.push(",\n      \"line_no\": ${m.line_no},\n")
+            out.push("      \"category\": ")
+            push_json_str(mut out, category_name(m.category))
+            out.push(",\n      \"desc\": ")
+            push_json_str(mut out, m.desc)
+            out.push(",\n      \"orig_line\": ")
+            push_json_str(mut out, m.orig_line)
+            out.push(",\n      \"mut_line\": ")
+            push_json_str(mut out, m.mut_line)
+            out.push("\n    }")
+            if i + 1 < selected.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("  ")
+    }
+    out.push("]\n}\n")
+    out
+}

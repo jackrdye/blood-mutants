@@ -1,0 +1,4 @@
+.blood-db/
+target/
+blood-mutants
+.DS_Store
