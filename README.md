@@ -22,7 +22,7 @@ Every surviving mutant is reported with its exact operator class, file, line, an
 
 ## Build & Install
 
-Built and verified on **Blood `0.0.26`** (requires `blood` on `PATH` or at `~/.blood/bin/blood` / `$BLOOD_BIN`; `git` required only for `--diff`):
+Built and verified on **Blood `0.0.28`** (requires `blood` on `PATH` or at `~/.blood/bin/blood` / `$BLOOD_BIN`; `git` required only for `--diff`):
 
 ```sh
 git clone https://github.com/jackrdye/blood-mutants.git
@@ -50,7 +50,7 @@ blood build --release -o blood-mutants
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | Runner: `[.Fs, .Process, .Env, .Stdio, .Scheduler]` (zero `.Net`) · `scanner.blood` & `report.blood`: **`needs {}`** |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 7/7 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
