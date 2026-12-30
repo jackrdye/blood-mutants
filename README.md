@@ -1,8 +1,36 @@
-# `blood-mutants`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-mutants — Native parallel mutation testing runner written 100% in Blood" width="100%" />
+  </picture>
+</div>
 
-**Find the changes your Blood tests miss, down to the file and line.**
+<p align="center">
+  <strong>Native parallel mutation testing runner written 100% in Blood.</strong>
+</p>
 
-Fast, native parallel mutation testing for the [Blood](https://github.com/anomalyco/blood) programming language — written 100% in Blood. Think [`cargo-mutants`](https://mutants.rs) for Blood: `blood-mutants` compiles to a single native binary with zero third-party Blood dependencies (requires `blood` at runtime, plus `git` for `--diff`), injects Blood-syntax-aware defects into non-test `.blood` files inside isolated verified worker sandboxes, classifies compiler refusals as **unviable** (never false kills), and prints exact kill rates plus every surviving `file:line` diff.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-%5B.Fs%2C%20.Process%2C%20.Env%2C%20.Stdio%2C%20.Scheduler%5D-30363d?style=flat-square" alt="caps: [.Fs, .Process, .Env, .Stdio, .Scheduler]" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-80.49%25-238636?style=flat-square" alt="Mutation kill rate 80.49%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
+
+<p align="center">
+  <a href="#worked-demo-pr-diff-gate--exact-surviving-fileline-output">Demo</a> ·
+  <a href="#build--install">Quickstart</a> ·
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="#architecture--capability-isolation">Architecture</a> ·
+  <a href="https://github.com/jackrdye?tab=repositories">All Blood Tools</a>
+</p>
+
+<p align="center">
+  <img src="assets/demo.gif" alt="blood-mutants live demo: parallel native Blood mutation testing" width="100%" />
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: PR Diff Gate + Exact Surviving `file:line` Output
 
