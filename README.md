@@ -1,40 +1,24 @@
 # `blood-mutants`
 
-**Fast, native parallel mutation testing for the [Blood](https://github.com/anomalyco/blood) programming language — written 100% in Blood.**
+**Find the changes your Blood tests miss, down to the file and line.**
 
-Think [`cargo-mutants`](https://mutants.rs) for Blood: `blood-mutants` compiles to a single native binary with zero third-party Blood dependencies (requires `blood` at runtime, plus `git` for `--diff`). It injects Blood-syntax-aware defects into non-test `.blood` files, validates every unmodified isolated worker sandbox before mutating, executes `blood test --fail-fast` in parallel via `std.tasks.PoolTasks` (with `BLOOD_NO_VERDICT_CACHE=1`), classifies Blood's authoritative `executed=`/`failed=`/`refused=` summary + timeouts so compiler refusals are always reported as **unviable** (never false kills), and outputs exact kill rates plus every surviving `file:line` diff.
+Fast, native parallel mutation testing for the [Blood](https://github.com/anomalyco/blood) programming language — written 100% in Blood. Think [`cargo-mutants`](https://mutants.rs) for Blood: `blood-mutants` compiles to a single native binary with zero third-party Blood dependencies (requires `blood` at runtime, plus `git` for `--diff`), injects Blood-syntax-aware defects into non-test `.blood` files inside isolated verified worker sandboxes, classifies compiler refusals as **unviable** (never false kills), and prints exact kill rates plus every surviving `file:line` diff.
 
-## Verification & Performance Scorecard
+## Worked Demo: PR Diff Gate + Exact Surviving `file:line` Output
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
-| :--- | :--- |
-| **Capability Isolation** | Runner: `[.Fs, .Process, .Env, .Stdio, .Scheduler]` (zero `.Net`) · `scanner.blood` & `report.blood`: **`needs {}`** |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 7/7 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (750 structured UTF-8 cases / 1,000 edges observed) |
-| **Self-Mutation (`blood-mutants`)** | `report.blood`: **80.49%** (33/41, **0 unviable**) · `scanner.blood`: **39.84%** (153/384, **0 unviable** — baseline for v0.2 test hardening) |
-| **End-to-End Regressions** | Verified live compiled CLI across nested `--diff`, UTF-8 `café.blood` + `diff.noprefix`, `0/0` → `null` + exit `1`, `--allow-empty`, `--list-only --max-mutants --json`, and broken worker baseline → exit `2` |
-| **Native `-O3` Throughput** | Sweeps **2,496 mutants** across 5 real Blood repos in **~5.7 min** (`--workers 8`) with **0 unviable/compile-error mutants** |
+Mutate only the `.blood` lines touched since `origin/main` and fail CI if the exact unrounded kill rate drops below `85%`:
 
-## Measured Results on `blood-finance`
+```sh
+./blood-mutants --repo . --diff origin/main --workers 6 --fail-under 85 --json mutants.json
+```
 
-Unfiltered runs (`blood-mutants --repo <repo> --workers 8`, Blood `0.0.26` `#26b18274`, timeouts counted as kills) across the 5-repository [`blood-finance`](https://github.com/blood-finance) suite — **0 unviable/compile-error mutants across 2,496 generated mutants**:
+Preview generated mutants without running tests, or inspect surviving diffs directly:
 
-| Repository | Killed / Viable | Raw Kill Rate | Unviable | Timeouts |
-| :--- | :---: | :---: | :---: | :---: |
-| [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) | 292 / 314 | **92.99%** | 0 | 0 |
-| [`blood-finance/blood-x402`](https://github.com/blood-finance/blood-x402) | 171 / 193 | **88.60%** | 0 | 0 |
-| [`blood-finance/blood-iso8583`](https://github.com/blood-finance/blood-iso8583) | 240 / 263 | **91.25%** | 0 | 0 |
-| [`blood-finance/tigerblood`](https://github.com/blood-finance/tigerblood) | 175 / 192 | **91.15%** | 0 | 2 |
-| [`blood-finance/blood-iso20022`](https://github.com/blood-finance/blood-iso20022)* | 1,074 / 1,534 | **70.01%** | 0 | 2 |
-| **Total (Unfiltered)** | **1,952 / 2,496** | **78.21%** | **0** | **4** |
+```sh
+./blood-mutants --repo . --list-only --max-mutants 25
+```
 
-*\*`blood-iso20022` scores **87.65%** (573/656) across `xml.blood`, `messages.blood`, and `types.blood`, and **57.06%** (501/878) across the static ISO country/IBAN tables in `ids.blood`.*
-
-## Architecture & Capability Isolation
-
-- **Pure scanner & reporter (`scanner.blood`, `report.blood`):** Zero `needs {}` — lexical masking, inline `test` block skipping, mutant generation, unified `git diff -U0` parsing, Blood output classification, and exact integer basis-point JSON/human reporting are 100% pure Blood.
-- **Zero `.Net` on the runner itself:** `package.blood` declares `caps: [.Fs, .Process, .Env, .Stdio, .Scheduler]` (no `.Net` capability on `blood-mutants`; note that spawned `blood test` / `git` subprocesses run under OS process permissions — see [SECURITY.md](SECURITY.md)).
-- **Pristine, verified worker sandboxes:** Never runs tests inside your working copy; copies pristine sources (excluding dotfiles and `target/`) into a private `0700` temp directory and requires every worker sandbox to pass its unmodified baseline before any mutant runs.
+Every surviving mutant is reported with its exact operator class, file, line, and single-line substitution (`GUARD`, `REL`, `EQ`, `LOGIC`, `BOOL`, `ARITH`) alongside per-file and total counts (`Killed`, `Survived`, `Unviable`, `Timeouts`, and exact basis-point kill rate).
 
 ## Build & Install
 
@@ -61,6 +45,40 @@ blood build --release -o blood-mutants
 # Target specific files, operator classes, or release native engine
 ./blood-mutants --repo . --files storage.blood wire.blood --categories GUARD,REL,EQ --engine native --release
 ```
+
+> Star `blood-mutants` to catch weak assertions in Blood PRs before they ship.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| :--- | :--- |
+| **Capability Isolation** | Runner: `[.Fs, .Process, .Env, .Stdio, .Scheduler]` (zero `.Net`) · `scanner.blood` & `report.blood`: **`needs {}`** |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 7/7 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (750 structured UTF-8 cases / 1,000 edges observed) |
+| **Self-Mutation (`blood-mutants`)** | `report.blood`: **80.49%** (33/41, **0 unviable**) · `scanner.blood`: **39.84%** (153/384, **0 unviable** — baseline for v0.2 test hardening) |
+| **End-to-End Regressions** | Verified live compiled CLI across nested `--diff`, UTF-8 `café.blood` + `diff.noprefix`, `0/0` → `null` + exit `1`, `--allow-empty`, `--list-only --max-mutants --json`, and broken worker baseline → exit `2` |
+| **Native `-O3` Throughput** | Sweeps **2,496 mutants** across 5 real Blood repos in **~5.7 min** (`--workers 8`) with **0 unviable/compile-error mutants** |
+
+## Measured Results on `blood-finance` (Wave 1 `v0.1.0` Snapshot)
+
+Dated **Wave 1 `v0.1.0` snapshot** of unfiltered runs (`blood-mutants --repo <repo> --workers 8`, Blood `0.0.26` `#26b18274`, timeouts counted as kills) across the initial 5-repository [`blood-finance`](https://github.com/blood-finance) suite — **0 unviable/compile-error mutants across 2,496 generated mutants** *(note: newer releases such as `tigerblood v0.2.0` report updated totals in their own READMEs after adding new modules)*:
+
+| Repository (`v0.1.0` snapshot) | Killed / Viable | Raw Kill Rate | Unviable | Timeouts |
+| :--- | :---: | :---: | :---: | :---: |
+| [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) | 292 / 314 | **92.99%** | 0 | 0 |
+| [`blood-finance/blood-x402`](https://github.com/blood-finance/blood-x402) | 171 / 193 | **88.60%** | 0 | 0 |
+| [`blood-finance/blood-iso8583`](https://github.com/blood-finance/blood-iso8583) | 240 / 263 | **91.25%** | 0 | 0 |
+| [`blood-finance/tigerblood`](https://github.com/blood-finance/tigerblood) (`v0.1.0`) | 175 / 192 | **91.15%** | 0 | 2 |
+| [`blood-finance/blood-iso20022`](https://github.com/blood-finance/blood-iso20022)* | 1,074 / 1,534 | **70.01%** | 0 | 2 |
+| **Total (Wave 1 `v0.1.0`, Unfiltered)** | **1,952 / 2,496** | **78.21%** | **0** | **4** |
+
+*\*`blood-iso20022` scores **87.65%** (573/656) across `xml.blood`, `messages.blood`, and `types.blood`, and **57.06%** (501/878) across the static ISO country/IBAN tables in `ids.blood`.*
+
+## Architecture & Capability Isolation
+
+- **Pure scanner & reporter (`scanner.blood`, `report.blood`):** Zero `needs {}` — lexical masking, inline `test` block skipping, mutant generation, unified `git diff -U0` parsing, Blood output classification, and exact integer basis-point JSON/human reporting are 100% pure Blood.
+- **Zero `.Net` on the runner itself:** `package.blood` declares `caps: [.Fs, .Process, .Env, .Stdio, .Scheduler]` (no `.Net` capability on `blood-mutants`; note that spawned `blood test` / `git` subprocesses run under OS process permissions — see [SECURITY.md](SECURITY.md)).
+- **Pristine, verified worker sandboxes:** Never runs tests inside your working copy; copies pristine sources (excluding dotfiles and `target/`) into a private `0700` temp directory and requires every worker sandbox to pass its unmodified baseline before any mutant runs.
 
 ## CLI Reference
 
