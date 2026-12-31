@@ -33,33 +33,170 @@ pub struct RunConfig {
     pub list_only: bool
 }
 
+priv fn is_path_sep(c: u8) -> bool {
+    c == '/' || c == '\\'
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn is_drive_prefix(b: [u8]) -> bool {
+    b.len() >= 2 && is_ascii_alpha(b[0]) && b[1] == ':'
+}
+
+priv fn str_contains_byte(s: str, target: u8) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn replace_byte(s: str, from: u8, to: u8) -> str {
+    let b: [u8] = s
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        buf.push_byte(if c == from { to } else { c })
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move buf)) ?? s.clone()
+}
+
+priv fn strip_trailing_seps(s: str) -> str {
+    let b: [u8] = s
+    let end: u64 = b.len()
+    while end > 0 && is_path_sep(b[end - 1]) {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn starts_with_unc_verbatim(b: [u8]) -> bool {
+    b.len() >= 8
+        && b[0] == '\\'
+        && b[1] == '\\'
+        && b[2] == '?'
+        && b[3] == '\\'
+        && (b[4] == 'U' || b[4] == 'u')
+        && (b[5] == 'N' || b[5] == 'n')
+        && (b[6] == 'C' || b[6] == 'c')
+        && b[7] == '\\'
+}
+
+priv fn unc_root_end(b: [u8], start: u64) -> Option<u64> {
+    let n: u64 = b.len()
+    let i: u64 = start
+    while i < n && !is_path_sep(b[i]) {
+        i += 1
+    }
+    if i == start || i >= n {
+        return .None
+    }
+    while i < n && is_path_sep(b[i]) {
+        i += 1
+    }
+    let share_start: u64 = i
+    while i < n && !is_path_sep(b[i]) {
+        i += 1
+    }
+    if i == share_start {
+        return .None
+    }
+    .Some(i)
+}
+
+priv fn is_safe_temp_byte(c: u8) -> bool {
+    is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+/// Produces a short, filesystem-safe ASCII label for private temporary worker roots.
+/// Prevents drive letters, separators, reserved characters, or overlong names from failing `mkdir`.
+priv fn sanitize_temp_label(name: str) -> str {
+    let b: [u8] = name
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.num.min(b.len(), 32))
+    let prev_under: bool = true
+    for i in 0..b.len() {
+        if buf.len() >= 32 {
+            break
+        }
+        let c: u8 = b[i]
+        if is_safe_temp_byte(c) {
+            buf.push_byte(c)
+            prev_under = c == '_'
+        } else if !prev_under {
+            buf.push_byte('_')
+            prev_under = true
+        }
+    }
+    let raw: str = std.text.from_utf8(std.bytes.Bytes.into_vec(move buf)) ?? ""
+    let rb: [u8] = raw
+    let end: u64 = rb.len()
+    while end > 0 && rb[end - 1] == '_' {
+        end -= 1
+    }
+    if end == 0 {
+        "repo"
+    } else {
+        raw[0..end].clone()
+    }
+}
+
 priv fn join_path(base: str, leaf: str) -> str {
     if base.is_empty() || base == "." {
         return leaf.clone()
     }
-    if base.ends_with("/") {
-        "$base$leaf"
+    let use_backslash: bool = str_contains_byte(base, '\\')
+    let norm_leaf: str = if use_backslash { replace_byte(leaf, '/', '\\') } else { leaf.clone() }
+    if base.ends_with("/") || base.ends_with("\\") {
+        "$base$norm_leaf"
+    } else if use_backslash {
+        "$base\\$norm_leaf"
     } else {
-        "$base/$leaf"
+        "$base/$norm_leaf"
     }
 }
 
 priv fn path_basename(path: str) -> str {
-    let trimmed: str = path.clone()
-    while trimmed.len() > 1 && trimmed.ends_with("/") {
-        trimmed = trimmed[0..(trimmed.len() - 1)].clone()
+    let b: [u8] = path
+    let work: str = if starts_with_unc_verbatim(b) {
+        match unc_root_end(b, 8) {
+            .Some(root_end) => path[root_end..b.len()].clone()
+            .None => return "root"
+        }
+    } else if b.len() >= 4 && b[0] == '\\' && b[1] == '\\' && b[2] == '?' && b[3] == '\\' {
+        let stripped: str = path[4..b.len()].clone()
+        let sb: [u8] = stripped
+        if is_drive_prefix(sb) {
+            stripped[2..sb.len()].clone()
+        } else {
+            stripped
+        }
+    } else if b.len() >= 2 && b[0] == '\\' && b[1] == '\\' {
+        match unc_root_end(b, 2) {
+            .Some(root_end) => path[root_end..b.len()].clone()
+            .None => return "root"
+        }
+    } else if is_drive_prefix(b) {
+        path[2..b.len()].clone()
+    } else {
+        path.clone()
     }
-    if trimmed == "/" || trimmed.is_empty() {
+
+    let trimmed: str = strip_trailing_seps(work)
+    if trimmed.is_empty() {
         return "root"
     }
-    let b: [u8] = trimmed
-    let last_slash: Option<u64> = .None
-    for i in 0..b.len() {
-        if b[i] == '/' {
-            last_slash = .Some(i)
+    let tb: [u8] = trimmed
+    let last_sep: Option<u64> = .None
+    for i in 0..tb.len() {
+        if is_path_sep(tb[i]) {
+            last_sep = .Some(i)
         }
     }
-    match last_slash {
+    match last_sep {
         .Some(idx) => {
             if idx + 1 < trimmed.len() {
                 trimmed[(idx + 1)..trimmed.len()].clone()
@@ -67,21 +204,57 @@ priv fn path_basename(path: str) -> str {
                 "root"
             }
         }
-        .None => trimmed.clone()
+        .None => trimmed
     }
 }
 
 priv fn path_parent(path: str) -> Option<str> {
     let b: [u8] = path
-    let last_slash: Option<u64> = .None
-    for i in 0..b.len() {
-        if b[i] == '/' {
-            last_slash = .Some(i)
+    let end: u64 = b.len()
+    while end > 1 && is_path_sep(b[end - 1]) {
+        if end == 3 && is_drive_prefix(b) {
+            break
+        }
+        end -= 1
+    }
+    let trimmed: str = path[0..end].clone()
+    let tb: [u8] = trimmed
+    if tb.is_empty() || (tb.len() == 1 && is_path_sep(tb[0])) {
+        return .None
+    }
+    let min_root: u64 = if starts_with_unc_verbatim(tb) {
+        match unc_root_end(tb, 8) {
+            .Some(r) => r
+            .None => return .None
+        }
+    } else if tb.len() >= 2 && tb[0] == '\\' && tb[1] == '\\' {
+        match unc_root_end(tb, 2) {
+            .Some(r) => r
+            .None => return .None
+        }
+    } else {
+        0
+    }
+    if tb.len() == 3 && is_drive_prefix(tb) && is_path_sep(tb[2]) {
+        return .None
+    }
+    let last_sep: Option<u64> = .None
+    for i in min_root..tb.len() {
+        if is_path_sep(tb[i]) {
+            last_sep = .Some(i)
         }
     }
-    match last_slash {
-        .Some(0) => .Some("/")
-        .Some(idx) => .Some(path[0..idx].clone())
+    match last_sep {
+        .Some(0) => .Some(trimmed[0..1].clone())
+        .Some(idx) => {
+            if idx == min_root {
+                .Some(trimmed[0..min_root].clone())
+            } else if idx == 2 && is_drive_prefix(tb) {
+                .Some(trimmed[0..3].clone())
+            } else {
+                .Some(trimmed[0..idx].clone())
+            }
+        }
         .None => .None
     }
 }
@@ -107,15 +280,28 @@ priv fn resolve_blood_bin(override: Option<str>) -> str needs { std.sys.Env, std
         }
         .None => {}
     }
+    let rel_bin: str = if std.os.target() is .Windows { ".blood\\bin\\blood.exe" } else { ".blood/bin/blood" }
     match std.sys.Env.var("HOME") {
         .Some(home) => {
-            let candidate: str = join_path(home, ".blood/bin/blood")
+            let candidate: str = join_path(home, rel_bin)
             let exists: bool = std.sys.Fs.exists(candidate) ?? false
             if exists {
                 return candidate
             }
         }
         .None => {}
+    }
+    if std.os.target() is .Windows {
+        match std.sys.Env.var("USERPROFILE") {
+            .Some(profile) => {
+                let candidate: str = join_path(profile, rel_bin)
+                let exists: bool = std.sys.Fs.exists(candidate) ?? false
+                if exists {
+                    return candidate
+                }
+            }
+            .None => {}
+        }
     }
     "blood"
 }
@@ -582,7 +768,8 @@ priv fn run_with_stop(config: RunConfig, ctx: RunContext, stop: std.sync.Atomic<
     // Create private (0700) temporary root BEFORE running any tests so we never pollute the source repo.
     let pid: u32 = std.sys.Process.pid()
     let stamp: u64 = std.perf.now_ns()
-    let tmp_root: str = join_path(ctx.temp_dir, "blood_mutants_${repo_name}_${pid}_${stamp}")
+    let safe_repo: str = sanitize_temp_label(repo_name)
+    let tmp_root: str = join_path(ctx.temp_dir, "blood_mutants_${safe_repo}_${pid}_${stamp}")
     std.sys.Fs.create_dir_mode(tmp_root, 448u32) catch {
         e => fail Error.Io("failed to create private temp root $tmp_root: $e")
     }

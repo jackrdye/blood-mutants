@@ -308,11 +308,70 @@ test "CLI parser, file discovery filters, path helpers, sorting, and determinist
     assert join_path("/a/b", "c.blood") == "/a/b/c.blood"
     assert join_path("/a/b/", "c.blood") == "/a/b/c.blood"
     assert join_path(".", "c.blood") == "c.blood"
+    assert join_path("D:\\tmp", "w0") == "D:\\tmp\\w0"
+    assert join_path("D:\\tmp\\", "w0") == "D:\\tmp\\w0"
+    assert join_path("D:\\work\\sample", "sub/a.blood") == "D:\\work\\sample\\sub\\a.blood"
     assert path_basename("/a/b/blood-ledger/") == "blood-ledger"
     assert path_basename("/") == "root"
+    assert path_basename("") == "root"
+    assert path_basename("A:\\work\\sample") == "sample"
+    assert path_basename("Z:\\work\\sample\\") == "sample"
+    assert path_basename("z:\\work\\sample\\\\") == "sample"
+    assert path_basename("a:/work/sample/") == "sample"
+    assert path_basename("D:\\") == "root"
+    assert path_basename("D:/") == "root"
+    assert path_basename("D:") == "root"
+    assert path_basename("D:sample") == "sample"
+    assert path_basename("\\\\?\\D:\\work\\sample\\") == "sample"
+    assert path_basename("\\\\?\\D:\\") == "root"
+    assert path_basename("\\\\?\\D:") == "root"
+    assert path_basename("\\\\?\\") == "root"
+    assert path_basename("\\\\?\\plain\\sample") == "sample"
+    assert path_basename("x\\?\\D:") == "D:"
+    assert path_basename("\\x?\\D:") == "D:"
+    assert path_basename("\\\\x\\D:") == "root"
+    assert path_basename("\\\\?xD:") == "root"
+    assert path_basename("\\\\?\\XNC\\server\\share\\sample") == "sample"
+    assert path_basename("\\\\?\\UXC\\server\\share\\sample") == "sample"
+    assert path_basename("\\\\?\\UNX\\server\\share\\sample") == "sample"
+    assert path_basename("\\\\server\\share\\sample") == "sample"
+    assert path_basename("\\\\server\\share\\sample\\") == "sample"
+    assert path_basename("\\\\server\\share") == "root"
+    assert path_basename("\\\\server\\share\\") == "root"
+    assert path_basename("\\\\?\\UNC\\server\\share\\sample\\") == "sample"
+    assert path_basename("\\\\?\\unc\\server\\share\\") == "root"
+    assert path_basename("\\\\?\\UNC\\") == "root"
+    assert path_basename("\\\\server") == "root"
+    assert path_basename("\\\\server\\") == "root"
+    assert path_basename("\\\\\\share\\repo") == "root"
+    assert path_basename("\\\\") == "root"
+    assert sanitize_temp_label("sample") == "sample"
+    assert sanitize_temp_label("blood-ledger_09AZaz") == "blood-ledger_09AZaz"
+    assert sanitize_temp_label("D:\\work\\sample") == "D_work_sample"
+    assert sanitize_temp_label("my:weird repo!") == "my_weird_repo"
+    assert sanitize_temp_label(":::") == "repo"
+    assert sanitize_temp_label("abcdefghijklmnopqrstuvwxyz0123456789") == "abcdefghijklmnopqrstuvwxyz012345"
     assert path_parent("/a/b/out.json") == .Some("/a/b")
     assert path_parent("/out.json") == .Some("/")
+    assert path_parent("\\out.json") == .Some("\\")
+    assert path_parent("/") == .None
+    assert path_parent("\\") == .None
     assert path_parent("out.json") == .None
+    assert path_parent("C:\\out\\report.json") == .Some("C:\\out")
+    assert path_parent("C:\\out\\") == .Some("C:\\")
+    assert path_parent("C:\\report.json") == .Some("C:\\")
+    assert path_parent("C:/out/report.json") == .Some("C:/out")
+    assert path_parent("C:\\") == .None
+    assert path_parent("C:\\\\") == .None
+    assert path_parent("\\\\server\\share\\dir\\out.json") == .Some("\\\\server\\share\\dir")
+    assert path_parent("\\\\server\\share\\out.json") == .Some("\\\\server\\share")
+    assert path_parent("\\\\server\\share") == .None
+    assert path_parent("\\\\server\\share\\") == .None
+    assert path_parent("\\\\server") == .None
+    assert path_parent("\\\\") == .None
+    assert path_parent("\\\\?\\UNC\\server\\share\\out.json") == .Some("\\\\?\\UNC\\server\\share")
+    assert path_parent("\\\\?\\UNC\\server\\share") == .None
+    assert path_parent("\\\\?\\UNC\\") == .None
 
     let names: Vec<str> = ["z.blood", "a.blood", "m.blood"]
     sort_strs(mut names)

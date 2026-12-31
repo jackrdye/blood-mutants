@@ -1,6 +1,6 @@
 namespace blood_mutants
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 /// Bitmask of enabled mutation operator categories.
 pub const CAT_GUARD: u32 = 1u32

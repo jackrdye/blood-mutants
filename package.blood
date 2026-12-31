@@ -1,6 +1,6 @@
 Package {
     name: "blood_mutants"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "blood_mutants.main"
     caps: [.Fs, .Process, .Env, .Stdio, .Scheduler]
 }
