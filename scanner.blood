@@ -1,6 +1,6 @@
 namespace blood_mutants
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.2.0"
 
 /// Bitmask of enabled mutation operator categories.
 pub const CAT_GUARD: u32 = 1u32
@@ -9,7 +9,8 @@ pub const CAT_EQ: u32 = 4u32
 pub const CAT_LOGIC: u32 = 8u32
 pub const CAT_BOOL: u32 = 16u32
 pub const CAT_ARITH: u32 = 32u32
-pub const CAT_ALL: u32 = CAT_GUARD | CAT_REL | CAT_EQ | CAT_LOGIC | CAT_BOOL | CAT_ARITH
+pub const CAT_BITWISE: u32 = 64u32
+pub const CAT_ALL: u32 = CAT_GUARD | CAT_REL | CAT_EQ | CAT_LOGIC | CAT_BOOL | CAT_ARITH | CAT_BITWISE
 
 @derive(Eq, Show)
 pub enum Error {
@@ -36,6 +37,7 @@ pub enum Category {
     Logic
     Bool
     Arith
+    Bitwise
 }
 
 priv fn category_name(c: Category) -> str {
@@ -46,6 +48,7 @@ priv fn category_name(c: Category) -> str {
         .Logic => "LOGIC"
         .Bool => "BOOL"
         .Arith => "ARITH"
+        .Bitwise => "BITWISE"
     }
 }
 
@@ -69,6 +72,8 @@ priv fn parse_categories(raw: str) -> u32 fails { Error } {
             mask = mask | CAT_BOOL
         } else if tok == "ARITH" {
             mask = mask | CAT_ARITH
+        } else if tok == "BITWISE" {
+            mask = mask | CAT_BITWISE
         } else {
             fail Error.InvalidArgs("unknown category: $tok")
         }
@@ -85,6 +90,11 @@ priv fn category_list_str(mask: u32) -> str {
     if (mask & CAT_ARITH) != 0u32 {
         if !first { out.push(", ") }
         out.push("ARITH")
+        first = false
+    }
+    if (mask & CAT_BITWISE) != 0u32 {
+        if !first { out.push(", ") }
+        out.push("BITWISE")
         first = false
     }
     if (mask & CAT_BOOL) != 0u32 {
@@ -492,46 +502,57 @@ priv fn contains_word(s: str, word: str) -> bool {
     false
 }
 
-priv fn emit_token_mutations(
-    line: str,
-    mask: [bool],
-    rel_path: str,
-    line_no: u64,
-    cat: Category,
-    needle: str,
-    repl: str,
-    desc: str,
-    word_boundary_left: bool,
-    word_boundary_right: bool,
-    mut mid: u64,
-    mut out: Vec<Mutant>,
-) {
-    let b: [u8] = line
-    let nb: [u8] = needle
+@derive(Copy, Eq)
+priv enum WordBoundary {
+    Unbounded
+    Right
+    Both
+}
+
+priv struct LineScan {
+    rel_path: str
+    line_no: u64
+    line: str
+    mask: Vec<bool>
+}
+
+priv struct TokenRule {
+    category: Category
+    needle: str
+    repl: str
+    desc: str
+    boundary: WordBoundary
+}
+
+priv fn emit_token_mutations(scan: LineScan, rule: TokenRule, mut mid: u64, mut out: Vec<Mutant>) {
+    let b: [u8] = scan.line
+    let nb: [u8] = rule.needle
     if nb.is_empty() || b.len() < nb.len() {
         return
     }
+    let check_left: bool = rule.boundary == WordBoundary.Both
+    let check_right: bool = rule.boundary == WordBoundary.Right || rule.boundary == WordBoundary.Both
     let i: u64 = 0
     while i + nb.len() <= b.len() {
-        if slice_eq(b, i, nb) && all_mask_true(mask, i, nb.len()) {
-            let left_ok: bool = !word_boundary_left || i == 0 || !is_ident_byte(b[i - 1])
-            let right_ok: bool = !word_boundary_right || (i + nb.len() == b.len()) || !is_ident_byte(b[i + nb.len()])
-            let generic_skip: bool = if cat == Category.Rel && needle == " < " {
-                looks_like_generic_angle(b, mask, i + 1, true)
-            } else if cat == Category.Rel && needle == " > " {
-                looks_like_generic_angle(b, mask, i + 1, false)
+        if slice_eq(b, i, nb) && all_mask_true(scan.mask, i, nb.len()) {
+            let left_ok: bool = !check_left || i == 0 || !is_ident_byte(b[i - 1])
+            let right_ok: bool = !check_right || (i + nb.len() == b.len()) || !is_ident_byte(b[i + nb.len()])
+            let generic_skip: bool = if rule.category == Category.Rel && rule.needle == " < " {
+                looks_like_generic_angle(b, scan.mask, i + 1, true)
+            } else if rule.category == Category.Rel && rule.needle == " > " {
+                looks_like_generic_angle(b, scan.mask, i + 1, false)
             } else {
                 false
             }
             if left_ok && right_ok && !generic_skip {
-                let mut_line: str = replace_span(line, i, i + nb.len(), repl)
+                let mut_line: str = replace_span(scan.line, i, i + nb.len(), rule.repl)
                 out.push(Mutant {
                     id: mid,
-                    rel_path: rel_path.clone(),
-                    line_no,
-                    category: cat,
-                    desc: desc.clone(),
-                    orig_line: line.clone(),
+                    rel_path: scan.rel_path.clone(),
+                    line_no: scan.line_no,
+                    category: rule.category,
+                    desc: rule.desc.clone(),
+                    orig_line: scan.line.clone(),
                     mut_line,
                 })
                 mid += 1
@@ -691,38 +712,60 @@ pub fn generate_mutants_for_file(
             }
         }
 
+        let scan: LineScan = LineScan {
+            rel_path: rel_path.clone(),
+            line_no,
+            line: line.clone(),
+            mask: mask.clone(),
+        }
+
         // 2. REL: relational boundary flips
         if (cat_mask & CAT_REL) != 0u32 {
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Rel, " <= ", " < ", "<= -> <", false, false, mut mid, mut mutants)
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Rel, " >= ", " > ", ">= -> >", false, false, mut mid, mut mutants)
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Rel, " < ", " <= ", "< -> <=", false, false, mut mid, mut mutants)
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Rel, " > ", " >= ", "> -> >=", false, false, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Rel, needle: " <= ", repl: " < ", desc: "<= -> <", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Rel, needle: " >= ", repl: " > ", desc: ">= -> >", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Rel, needle: " < ", repl: " <= ", desc: "< -> <=", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Rel, needle: " > ", repl: " >= ", desc: "> -> >=", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
         }
 
         // 3. EQ: equality flips
         if (cat_mask & CAT_EQ) != 0u32 {
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Eq, " == ", " != ", "== -> !=", false, false, mut mid, mut mutants)
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Eq, " != ", " == ", "!= -> ==", false, false, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Eq, needle: " == ", repl: " != ", desc: "== -> !=", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Eq, needle: " != ", repl: " == ", desc: "!= -> ==", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
         }
 
         // 4. LOGIC: boolean combinator flips
         if (cat_mask & CAT_LOGIC) != 0u32 {
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Logic, " && ", " || ", "&& -> ||", false, false, mut mid, mut mutants)
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Logic, " || ", " && ", "|| -> &&", false, false, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Logic, needle: " && ", repl: " || ", desc: "&& -> ||", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Logic, needle: " || ", repl: " && ", desc: "|| -> &&", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
         }
 
         // 5. BOOL: return literal flips
         if (cat_mask & CAT_BOOL) != 0u32 {
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Bool, "return true", "return false", "return true -> false", true, true, mut mid, mut mutants)
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Bool, "return false", "return true", "return false -> true", true, true, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Bool, needle: "return true", repl: "return false", desc: "return true -> false", boundary: WordBoundary.Both }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Bool, needle: "return false", repl: "return true", desc: "return false -> true", boundary: WordBoundary.Both }, mut mid, mut mutants)
         }
 
-        // 6. ARITH: off-by-one integer mutations
+        // 6. ARITH: off-by-one and multiplicative integer mutations
         if (cat_mask & CAT_ARITH) != 0u32 {
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Arith, " + 1", " + 2", "+ 1 -> + 2", false, true, mut mid, mut mutants)
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Arith, " - 1", " - 0", "- 1 -> - 0", false, true, mut mid, mut mutants)
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Arith, " + 1u64", " + 2u64", "+ 1u64 -> + 2u64", false, true, mut mid, mut mutants)
-            emit_token_mutations(line, mask, rel_path, line_no, Category.Arith, " - 1u64", " - 0u64", "- 1u64 -> - 0u64", false, true, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Arith, needle: " + 1", repl: " + 2", desc: "+ 1 -> + 2", boundary: WordBoundary.Right }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Arith, needle: " - 1", repl: " - 0", desc: "- 1 -> - 0", boundary: WordBoundary.Right }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Arith, needle: " + 1u64", repl: " + 2u64", desc: "+ 1u64 -> + 2u64", boundary: WordBoundary.Right }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Arith, needle: " - 1u64", repl: " - 0u64", desc: "- 1u64 -> - 0u64", boundary: WordBoundary.Right }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Arith, needle: " * ", repl: " / ", desc: "* -> /", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Arith, needle: " / ", repl: " * ", desc: "/ -> *", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Arith, needle: " % ", repl: " / ", desc: "% -> /", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+        }
+
+        // 7. BITWISE: shift & bitwise combinator flips (skip `|` on `=>` match-arm lines)
+        if (cat_mask & CAT_BITWISE) != 0u32 {
+            emit_token_mutations(scan, TokenRule { category: Category.Bitwise, needle: " << ", repl: " >> ", desc: "<< -> >>", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Bitwise, needle: " >> ", repl: " << ", desc: ">> -> <<", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Bitwise, needle: " & ", repl: " | ", desc: "& -> |", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            if !contains_substr(line, "=>") {
+                emit_token_mutations(scan, TokenRule { category: Category.Bitwise, needle: " | ", repl: " & ", desc: "| -> &", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            }
+            emit_token_mutations(scan, TokenRule { category: Category.Bitwise, needle: " ^ ", repl: " & ", desc: "^ -> &", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
+            emit_token_mutations(scan, TokenRule { category: Category.Bitwise, needle: " ^ ", repl: " | ", desc: "^ -> |", boundary: WordBoundary.Unbounded }, mut mid, mut mutants)
         }
     }
 

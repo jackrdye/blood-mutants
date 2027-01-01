@@ -16,10 +16,13 @@ Options:
   --repo PATH                Path to Blood package or workspace (default: .)
   --diff [BASE_REF]          Only mutate .blood lines changed vs git BASE_REF (default: HEAD)
   --files SUBSTR...          Substring filter(s) for relative .blood paths
-  --categories LIST          Comma-separated: GUARD,REL,EQ,LOGIC,BOOL,ARITH (default: all)
+  --categories LIST          Comma-separated: GUARD,REL,EQ,LOGIC,BOOL,ARITH,BITWISE (default: all)
   --workers N                Max parallel sandboxes, capped at pool width (default: 6)
   --json [PATH]              Write JSON report to PATH (or stdout when omitted / '-')
   --out PATH                 Alias for --json PATH
+  --sarif PATH               Write SARIF v2.1.0 JSON report to PATH (or '-' for stdout)
+  --github-annotations       Emit GitHub Actions ::warning annotations for surviving mutants
+  --github-summary [PATH]    Write Markdown step summary to PATH (defaults to $$GITHUB_STEP_SUMMARY or stdout)
   --fail-under PCT           Exit with code 1 if exact kill rate < PCT (e.g. 85 or 85.5)
   --allow-empty              Exit 0 instead of 1 when --fail-under runs on 0 viable mutants
   --max-mutants N            Deterministic random sample cap (0 = exhaustive)
@@ -52,6 +55,9 @@ priv fn parse_cli_args(args: [str]) -> CliAction fails { Error } {
         allow_empty: false,
         blood_bin_override: .None,
         json_out: .None,
+        sarif_out: .None,
+        github_annotations: false,
+        github_summary_out: .None,
         fail_under_bp: .None,
         list_only: false,
     }
@@ -148,6 +154,21 @@ priv fn parse_cli_args(args: [str]) -> CliAction fails { Error } {
             if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --out") }
             cfg.json_out = .Some(args[i + 1].clone())
             i += 2
+        } else if a == "--sarif" {
+            if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --sarif") }
+            cfg.sarif_out = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--github-annotations" {
+            cfg.github_annotations = true
+            i += 1
+        } else if a == "--github-summary" {
+            if i + 1 < args.len() && (!args[i + 1].starts_with("-") || args[i + 1] == "-") {
+                cfg.github_summary_out = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                cfg.github_summary_out = .Some("")
+                i += 1
+            }
         } else if a == "--fail-under" {
             if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --fail-under") }
             cfg.fail_under_bp = .Some(parse_pct_bp(args[i + 1])?)

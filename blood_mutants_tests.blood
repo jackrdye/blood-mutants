@@ -41,6 +41,7 @@ test "inline test brace on next line"
             .Logic => { saw_logic = true }
             .Bool => { saw_bool = true }
             .Arith => {}
+            .Bitwise => {}
         }
     }
     assert saw_one_liner && saw_guard && saw_rel && saw_eq && saw_logic && saw_bool
@@ -57,9 +58,9 @@ test "inline test brace on next line"
     assert tmuts[0].line_no == 7 && tmuts[0].category == Category.Arith && tmuts[0].mut_line == "    x + 2"
 }
 
-test "all 6 mutation categories, else-if and multiline guards, category parser, and line application" {
-    assert parse_categories("guard, rel , EQ,logic,Bool,arith")? == CAT_ALL
-    assert category_list_str(CAT_ALL) == "[ARITH, BOOL, EQ, GUARD, LOGIC, REL]"
+test "all 7 mutation categories, else-if and multiline guards, category parser, and line application" {
+    assert parse_categories("guard, rel , EQ,logic,Bool,arith,bitwise")? == CAT_ALL
+    assert category_list_str(CAT_ALL) == "[ARITH, BITWISE, BOOL, EQ, GUARD, LOGIC, REL]"
     assert category_list_str(CAT_GUARD | CAT_REL) == "[GUARD, REL]"
     assert (try parse_categories("GUARD,BOGUS")) is .Err(Error.InvalidArgs(_))
     assert (try parse_categories(" , ")) is .Err(Error.InvalidArgs(_))
@@ -74,7 +75,15 @@ pub fn g(a: u64, b: u64) -> u64 fails { E } {
     let x = a + 1u64
     let y = b - 1u64
     let z = x - 1
-    z + 1
+    let p = (x * y) / 2
+    let q = p % 3
+    let sh = (q << 1) >> 2
+    let bm = (sh & 0xFF) | (a ^ b)
+    match status {
+        .Killed | .Timeout => return 1
+        _ => {}
+    }
+    z + 1 + bm
 }
 """
     let muts: Vec<Mutant> = generate_mutants_for_file("g.blood", src, CAT_ALL, 10, .None)
@@ -82,13 +91,46 @@ pub fn g(a: u64, b: u64) -> u64 fails { E } {
     assert muts[0].category == Category.Guard && muts[0].desc == "delete multiline fail/return guard"
     assert muts[0].mut_line == "    if false {"
     let saw_else_if_guard: bool = false
+    let saw_mul: bool = false
+    let saw_div: bool = false
+    let saw_mod: bool = false
+    let saw_shl: bool = false
+    let saw_shr: bool = false
+    let saw_band: bool = false
+    let saw_bor: bool = false
+    let saw_bxor_and: bool = false
+    let saw_bxor_or: bool = false
     for m in muts {
         if m.line_no == 4 && m.category == Category.Guard {
             assert m.mut_line == "    } else if false { return 99 }"
             saw_else_if_guard = true
         }
+        if m.category == Category.Arith && m.desc == "* -> /" { saw_mul = true }
+        if m.category == Category.Arith && m.desc == "/ -> *" { saw_div = true }
+        if m.category == Category.Arith && m.desc == "% -> /" { saw_mod = true }
+        if m.category == Category.Bitwise && m.desc == "<< -> >>" { saw_shl = true }
+        if m.category == Category.Bitwise && m.desc == ">> -> <<" { saw_shr = true }
+        if m.category == Category.Bitwise && m.desc == "& -> |" { saw_band = true }
+        if m.category == Category.Bitwise && m.desc == "| -> &" {
+            // Never mutate `|` inside match-arm pattern `.Killed | .Timeout =>`!
+            assert m.line_no != 15
+            saw_bor = true
+        }
+        if m.category == Category.Bitwise && m.desc == "^ -> &" { saw_bxor_and = true }
+        if m.category == Category.Bitwise && m.desc == "^ -> |" { saw_bxor_or = true }
     }
-    assert saw_else_if_guard
+    assert saw_else_if_guard && saw_mul && saw_div && saw_mod
+    assert saw_shl && saw_shr && saw_band && saw_bor && saw_bxor_and && saw_bxor_or
+
+    // Category filter isolates BITWISE cleanly, word boundaries skip `+ 10` / `return true_flag`,
+    // and spaced generic angles (`Map < u64, u64 >`) are not mutated as `<` / `>`.
+    let arith_only: Vec<Mutant> = generate_mutants_for_file("g.blood", src, CAT_ARITH, 1, .None)
+    for m in arith_only {
+        assert m.category == Category.Arith
+    }
+    let edge_src: str = "pub fn e(a: u64) -> u64 {\n    let m = Map < u64, u64 > .new()\n    let x = a + 10\n    if return_true_flag { return true_flag }\n    x\n}\n"
+    let edge_muts: Vec<Mutant> = generate_mutants_for_file("e.blood", edge_src, CAT_REL | CAT_BOOL | CAT_ARITH, 1, .None)
+    assert edge_muts.is_empty()
 
     // Applying a single-line mutation preserves all surrounding lines & CRLF/LF endings
     let orig: str = "line1\r\n    if x == 0 { return 1 }\r\nline3\r\n"
@@ -232,6 +274,28 @@ test "report metrics, exact unrounded fail-under, empty viable -> None/null, and
     assert !contains_substr(js, "    },\n  },")
     assert contains_substr(js, "    },\n    {\n      \"id\": 5")
     assert !contains_substr(js, "    },\n  ]")
+
+    // GitHub Actions annotations, step summary, and SARIF v2.1.0 formatters
+    let ann: str = format_github_annotations(rep)
+    assert contains_substr(ann, "::warning file=a.blood,line=12::Surviving mutant #2 [EQ]")
+    assert contains_substr(ann, "::warning file=b.blood,line=9::Surviving mutant #5 [BOOL]")
+    assert escape_github_prop("a:b,c%d\r\n") == "a%3Ab%2Cc%25d%0D%0A"
+    assert escape_github_msg("100% ok\r\nnext") == "100%25 ok%0D%0Anext"
+
+    let sum: str = format_github_summary(rep)
+    assert contains_substr(sum, "## blood-mutants Summary: `demo`")
+    assert contains_substr(sum, "| Kill Rate | **50.00%** |")
+    assert contains_substr(sum, "<summary>Surviving Mutants (2)</summary>")
+    assert contains_substr(sum, "`a.blood:12`")
+
+    let sarif: str = format_sarif_report(rep)
+    assert contains_substr(sarif, "\"version\": \"2.1.0\"")
+    assert contains_substr(sarif, "\"ruleId\": \"blood-mutants/EQ\"")
+    assert contains_substr(sarif, "\"ruleId\": \"blood-mutants/BOOL\"")
+    assert contains_substr(sarif, "\"uri\": \"a.blood\"")
+    assert contains_substr(sarif, "\"startLine\": 12")
+    assert contains_substr(sarif, "        },\n        {\n          \"ruleId\": \"blood-mutants/BOOL\"")
+    assert !contains_substr(sarif, "        },\n      ]")
 }
 
 test "CLI parser, file discovery filters, path helpers, sorting, and deterministic sampling" {
@@ -260,6 +324,9 @@ test "CLI parser, file discovery filters, path helpers, sorting, and determinist
         "--allow-empty",
         "--blood-bin", "/usr/local/bin/blood",
         "--json", "out.json",
+        "--sarif", "out.sarif",
+        "--github-annotations",
+        "--github-summary", "summary.md",
         "--fail-under", "85.5",
         "--list-only",
     ])? {
@@ -272,19 +339,38 @@ test "CLI parser, file discovery filters, path helpers, sorting, and determinist
             assert c.engine == TestEngine.Native && c.release && c.include_main && c.allow_empty && c.list_only
             assert c.blood_bin_override == .Some("/usr/local/bin/blood")
             assert c.json_out == .Some("out.json")
+            assert c.sarif_out == .Some("out.sarif")
+            assert c.github_annotations
+            assert c.github_summary_out == .Some("summary.md")
             assert c.fail_under_bp == .Some(8550)
         }
         _ => assert false
     }
 
-    match parse_cli_args(["--diff", "--json", "--engine", "vm"])? {
+    match parse_cli_args(["--diff", "--json", "--github-summary", "--engine", "vm"])? {
         .Run(c) => {
             assert c.diff_base == .Some("HEAD")
             assert c.json_out == .Some("-")
+            assert c.github_summary_out == .Some("")
             assert c.engine == TestEngine.Vm
+            assert uses_machine_stdout(c, .None)
         }
         _ => assert false
     }
+    match parse_cli_args(["--sarif", "-"])? {
+        .Run(c) => {
+            assert uses_machine_stdout(c, .None)
+        }
+        _ => assert false
+    }
+    match parse_cli_args(["--sarif", "out.sarif", "--json", "out.json"])? {
+        .Run(c) => {
+            assert !uses_machine_stdout(c, .Some("summary.md"))
+            assert uses_machine_stdout(c, .Some("-"))
+        }
+        _ => assert false
+    }
+    assert (try parse_cli_args(["--sarif"])) is .Err(Error.InvalidArgs(_))
 
     // Verify build_blood_test_cmd emits exact engine & release flags
     let vm_cmd: std.sys.Command = build_blood_test_cmd("blood", ".", [], 20, TestEngine.Vm, false)

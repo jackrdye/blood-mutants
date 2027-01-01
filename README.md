@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.28-dc2626?style=flat-square" alt="Blood 0.0.28" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.30-dc2626?style=flat-square" alt="Blood 0.0.30" /></a>
   <img src="https://img.shields.io/badge/caps-%5B.Fs%2C%20.Process%2C%20.Env%2C%20.Stdio%2C%20.Scheduler%5D-30363d?style=flat-square" alt="caps: [.Fs, .Process, .Env, .Stdio, .Scheduler]" />
   <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-80.49%25-238636?style=flat-square" alt="Mutation kill rate 80.49%" /></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
@@ -30,7 +30,7 @@
 </p>
 
 > [!WARNING]
-> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production real-money funds — use synthetic data only.
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.30`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: PR Diff Gate + Exact Surviving `file:line` Output
 
@@ -46,11 +46,11 @@ Preview generated mutants without running tests, or inspect surviving diffs dire
 ./blood-mutants --repo . --list-only --max-mutants 25
 ```
 
-Every surviving mutant is reported with its exact operator class, file, line, and single-line substitution (`GUARD`, `REL`, `EQ`, `LOGIC`, `BOOL`, `ARITH`) alongside per-file and total counts (`Killed`, `Survived`, `Unviable`, `Timeouts`, and exact basis-point kill rate).
+Every surviving mutant is reported with its exact operator class, file, line, and single-line substitution (`GUARD`, `REL`, `EQ`, `LOGIC`, `BOOL`, `ARITH`, `BITWISE`) alongside per-file and total counts (`Killed`, `Survived`, `Unviable`, `Timeouts`, and exact basis-point kill rate), with optional JSON, SARIF v2.1.0, GitHub Actions inline `::warning` annotations, and Markdown step-summary outputs.
 
 ## Build & Install
 
-Built and verified on **Blood `0.0.28`** (requires `blood` on `PATH` or at `~/.blood/bin/blood` / `$BLOOD_BIN`; `git` required only for `--diff`):
+Built and verified on **Blood `0.0.30`** (requires `blood` on `PATH` or at `~/.blood/bin/blood` / `$BLOOD_BIN`; `git` required only for `--diff`):
 
 ```sh
 git clone https://github.com/jackrdye/blood-mutants.git
@@ -64,8 +64,8 @@ blood build --release -o blood-mutants
 # Exhaustive parallel mutation run across a Blood package or workspace
 ./blood-mutants --repo . --workers 8
 
-# PR / CI mode: only mutate lines changed vs origin/main and fail below exact 85%
-./blood-mutants --repo . --diff origin/main --workers 6 --fail-under 85 --json mutants.json
+# PR / CI mode: only mutate lines changed vs origin/main, emit inline annotations + SARIF + summary, and fail below 85%
+./blood-mutants --repo . --diff origin/main --workers 6 --fail-under 85 --github-annotations --sarif mutants.sarif --github-summary
 
 # Fast preview of generated/sampled mutants (supports --json too, no tests executed)
 ./blood-mutants --repo . --list-only --max-mutants 25
@@ -78,7 +78,7 @@ blood build --release -o blood-mutants
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test/fuzz; baseline mutants/benches `0.0.26`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.30 #76630ce8` check/lint/test/fuzz; baseline mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | Runner: `[.Fs, .Process, .Env, .Stdio, .Scheduler]` (zero `.Net`) · `scanner.blood` & `report.blood`: **`needs {}`** |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 7/7 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
@@ -115,10 +115,13 @@ Dated **Wave 1 `v0.1.0` snapshot** of unfiltered runs (`blood-mutants --repo <re
 | `--repo PATH` | `.` | Path to Blood package or workspace |
 | `--diff [BASE_REF]` | *(off)* | Only mutate `.blood` lines added/modified vs `BASE_REF` (defaults to `HEAD` when given bare `--diff`; uses hardened `git diff --relative --no-ext-diff`) |
 | `--files SUBSTR...` | *(all)* | Substring filter(s) for relative `.blood` source paths |
-| `--categories LIST` | `GUARD,REL,EQ,LOGIC,BOOL,ARITH` | Comma-separated operator classes to generate |
+| `--categories LIST` | `GUARD,REL,EQ,LOGIC,BOOL,ARITH,BITWISE` | Comma-separated operator classes to generate |
 | `--workers N` | `6` | Maximum parallel warm sandboxes, capped by the runtime pool width and selected mutant count |
 | `--json [PATH]` | *(off)* | Write structured JSON report (`--json report.json` or `--json -` / bare `--json` for stdout); works with `--list-only` |
 | `--out PATH` | *(off)* | Alias for `--json PATH` |
+| `--sarif PATH` | *(off)* | Write SARIF v2.1.0 JSON report for GitHub Code Scanning (`-` for stdout) |
+| `--github-annotations` | *(off)* | Emit GitHub Actions `::warning file=...,line=...` inline annotations for surviving mutants |
+| `--github-summary [PATH]` | *(off)* | Write Markdown step summary to `PATH` (defaults to `$GITHUB_STEP_SUMMARY`, or stdout when unset) |
 | `--fail-under PCT` | *(off)* | Exit code `1` if exact unrounded kill rate (`killed / viable`) is `< PCT`, or if `viable == 0` unless `--allow-empty` is set |
 | `--allow-empty` | *(off)* | Exit `0` instead of `1` when `--fail-under` runs with `0` viable mutants |
 | `--max-mutants N` | `0` *(all)* | Deterministic Fisher-Yates random sample cap |
@@ -141,7 +144,8 @@ Dated **Wave 1 `v0.1.0` snapshot** of unfiltered runs (`blood-mutants --repo <re
 - **`EQ`** — Equality inversions (`==` ↔ `!=`)
 - **`LOGIC`** — Boolean combinator flips (`&&` ↔ `||`)
 - **`BOOL`** — Return literal flips (`return true` ↔ `return false`)
-- **`ARITH`** — Off-by-one integer mutations (`+ 1` → `+ 2`, `- 1` → `- 0`, plus `u64` suffixed forms)
+- **`ARITH`** — Off-by-one integer mutations (`+ 1` → `+ 2`, `- 1` → `- 0`, `u64` suffixed forms) and multiplicative/division flips (`*` ↔ `/`, `%` → `/`)
+- **`BITWISE`** — Shift and bitwise combinator flips (`<<` ↔ `>>`, `&` ↔ `|`, `^` → `&` / `|`; skips `|` inside `match`-arm patterns)
 
 ## Timeouts and cancellation
 

@@ -29,6 +29,9 @@ pub struct RunConfig {
     pub allow_empty: bool
     pub blood_bin_override: Option<str>
     pub json_out: Option<str>
+    pub sarif_out: Option<str>
+    pub github_annotations: bool
+    pub github_summary_out: Option<str>
     pub fail_under_bp: Option<u64>
     pub list_only: bool
 }
@@ -603,7 +606,7 @@ priv fn log_line(to_stderr: bool, msg: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn write_json_target(out_path: str, payload: str, json_stdout: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+priv fn write_artifact_target(out_path: str, payload: str, label: str, quiet_stdout: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     if out_path == "-" {
         std.sys.Stdio.write_out(payload) catch { e => fail Error.Io("$e") }
     } else {
@@ -616,7 +619,7 @@ priv fn write_json_target(out_path: str, payload: str, json_stdout: bool) needs 
             .None => {}
         }
         write_fast(out_path, payload)?
-        log_line(json_stdout, "\nSaved JSON report -> $out_path")
+        log_line(quiet_stdout, "\nSaved $label -> $out_path")
     }
 }
 
@@ -633,6 +636,7 @@ priv struct RunContext {
     blood_bin: str
     child_env: Vec<str>
     temp_dir: str
+    github_step_summary: Option<str>
 }
 
 priv fn run_context(cfg: RunConfig) -> RunContext needs { std.sys.Env, std.sys.Fs } {
@@ -640,7 +644,24 @@ priv fn run_context(cfg: RunConfig) -> RunContext needs { std.sys.Env, std.sys.F
         blood_bin: resolve_blood_bin(cfg.blood_bin_override),
         child_env: build_child_env(),
         temp_dir: std.sys.temp_dir(),
+        github_step_summary: std.sys.Env.var("GITHUB_STEP_SUMMARY"),
     }
+}
+
+priv fn uses_machine_stdout(cfg: RunConfig, summary_target: Option<str>) -> bool {
+    let json_dash: bool = match cfg.json_out {
+        .Some(p) => p == "-"
+        .None => false
+    }
+    let sarif_dash: bool = match cfg.sarif_out {
+        .Some(p) => p == "-"
+        .None => false
+    }
+    let summary_dash: bool = match summary_target {
+        .Some(p) => p == "-"
+        .None => false
+    }
+    json_dash || sarif_dash || summary_dash
 }
 
 priv fn run_with_stop(config: RunConfig, ctx: RunContext, stop: std.sync.Atomic<bool>) -> (MutationReport, u8)
@@ -703,10 +724,20 @@ priv fn run_with_stop(config: RunConfig, ctx: RunContext, stop: std.sync.Atomic<
     }
 
     let total_generated: u64 = all_mutants.len()
-    let json_stdout: bool = match cfg.json_out {
-        .Some(p) => p == "-"
-        .None => false
+    let summary_target: Option<str> = match cfg.github_summary_out {
+        .Some(p) => {
+            if p.is_empty() {
+                match ctx.github_step_summary {
+                    .Some(env_path) => if env_path.is_empty() { .Some("-") } else { .Some(env_path.clone()) }
+                    .None => .Some("-")
+                }
+            } else {
+                .Some(p.clone())
+            }
+        }
+        .None => .None
     }
+    let json_stdout: bool = uses_machine_stdout(cfg, summary_target)
     let diff_note: str = match cfg.diff_base {
         .Some(r) => " diff=$r"
         .None => ""
@@ -734,7 +765,7 @@ priv fn run_with_stop(config: RunConfig, ctx: RunContext, stop: std.sync.Atomic<
         match cfg.json_out {
             .Some(out_path) => {
                 let payload: str = format_json_list(repo_name, total_generated, all_mutants)
-                write_json_target(out_path, payload, json_stdout)?
+                write_artifact_target(out_path, payload, "JSON report", json_stdout)?
             }
             .None => {}
         }
@@ -747,7 +778,7 @@ priv fn run_with_stop(config: RunConfig, ctx: RunContext, stop: std.sync.Atomic<
     if all_mutants.is_empty() {
         let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000
         let rep: MutationReport = build_report(repo_name, elapsed_ms, total_generated, [])
-        emit_outputs(cfg, rep, json_stdout)?
+        emit_outputs(cfg, rep, summary_target, json_stdout)?
         match cfg.fail_under_bp {
             .Some(min_bp) => {
                 if !cfg.allow_empty {
@@ -898,7 +929,7 @@ priv fn run_with_stop(config: RunConfig, ctx: RunContext, stop: std.sync.Atomic<
 
     let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000
     let rep: MutationReport = build_report(repo_name, elapsed_ms, total_generated, outcomes)
-    emit_outputs(cfg, rep, json_stdout)?
+    emit_outputs(cfg, rep, summary_target, json_stdout)?
 
     match cfg.fail_under_bp {
         .Some(min_bp) => {
@@ -921,15 +952,44 @@ priv fn run_with_stop(config: RunConfig, ctx: RunContext, stop: std.sync.Atomic<
     (rep, 0u8)
 }
 
-priv fn emit_outputs(cfg: RunConfig, rep: MutationReport, json_stdout: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+priv fn emit_outputs(
+    cfg: RunConfig,
+    rep: MutationReport,
+    summary_target: Option<str>,
+    json_stdout: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     if !json_stdout {
         let human: str = format_human_report(rep)
         std.sys.Stdio.write_out(human) catch { e => fail Error.Io("$e") }
     }
+    if cfg.github_annotations {
+        let notes: str = format_github_annotations(rep)
+        if !notes.is_empty() {
+            if json_stdout {
+                std.sys.Stdio.eprintln(notes.trim())
+            } else {
+                std.sys.Stdio.write_out(notes) catch { e => fail Error.Io("$e") }
+            }
+        }
+    }
     match cfg.json_out {
         .Some(out_path) => {
             let payload: str = format_json_report(rep)
-            write_json_target(out_path, payload, json_stdout)?
+            write_artifact_target(out_path, payload, "JSON report", json_stdout)?
+        }
+        .None => {}
+    }
+    match cfg.sarif_out {
+        .Some(out_path) => {
+            let payload: str = format_sarif_report(rep)
+            write_artifact_target(out_path, payload, "SARIF report", json_stdout)?
+        }
+        .None => {}
+    }
+    match summary_target {
+        .Some(out_path) => {
+            let payload: str = format_github_summary(rep)
+            write_artifact_target(out_path, payload, "GitHub summary", json_stdout)?
         }
         .None => {}
     }

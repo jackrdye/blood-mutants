@@ -378,3 +378,147 @@ priv fn format_json_list(repo: str, total_generated: u64, selected: [Mutant]) ->
     out.push("]\n}\n")
     out
 }
+
+priv fn push_bytes_str(mut buf: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        buf.push_byte(b[i])
+    }
+}
+
+priv fn escape_github_prop(s: str) -> str {
+    let b: [u8] = s
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '%' {
+            push_bytes_str(mut buf, "%25")
+        } else if c == '\r' {
+            push_bytes_str(mut buf, "%0D")
+        } else if c == '\n' {
+            push_bytes_str(mut buf, "%0A")
+        } else if c == ':' {
+            push_bytes_str(mut buf, "%3A")
+        } else if c == ',' {
+            push_bytes_str(mut buf, "%2C")
+        } else {
+            buf.push_byte(c)
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move buf)) ?? s.clone()
+}
+
+priv fn escape_github_msg(s: str) -> str {
+    let b: [u8] = s
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '%' {
+            push_bytes_str(mut buf, "%25")
+        } else if c == '\r' {
+            push_bytes_str(mut buf, "%0D")
+        } else if c == '\n' {
+            push_bytes_str(mut buf, "%0A")
+        } else {
+            buf.push_byte(c)
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move buf)) ?? s.clone()
+}
+
+/// Formats surviving mutants as GitHub Actions inline PR diff annotations (`::warning ...`).
+pub fn format_github_annotations(rep: MutationReport) -> str {
+    let out: str = ""
+    for m in rep.survivors {
+        let file_esc: str = escape_github_prop(m.rel_path)
+        let msg_raw: str = "Surviving mutant #${m.id} [${category_name(m.category)}] (${m.desc}): ${m.orig_line.trim()} ==> ${m.mut_line.trim()}"
+        let msg_esc: str = escape_github_msg(msg_raw)
+        out.push("::warning file=$file_esc,line=${m.line_no}::$msg_esc\n")
+    }
+    out
+}
+
+/// Formats a clean emoji-free Markdown report suitable for `$GITHUB_STEP_SUMMARY`.
+pub fn format_github_summary(rep: MutationReport) -> str {
+    let out: str = "## blood-mutants Summary: `${rep.repo}`\n\n"
+    out.push("| Metric | Value |\n")
+    out.push("| :--- | :--- |\n")
+    out.push("| Kill Rate | **${format_opt_bp_pct(rep.kill_rate_bp)}** |\n")
+    out.push("| Killed | ${rep.killed} (timeouts: ${rep.timeouts}) |\n")
+    out.push("| Survived | ${rep.survived} |\n")
+    out.push("| Unviable | ${rep.unviable} |\n")
+    out.push("| Selected / Generated | ${rep.total_selected} / ${rep.total_generated} |\n")
+    out.push("| Elapsed | ${format_ms_secs(rep.elapsed_ms)}s |\n")
+
+    if !rep.per_file.is_empty() {
+        out.push("\n### Per-File Breakdown\n\n")
+        out.push("| File | Killed | Viable | Kill Rate | Unviable |\n")
+        out.push("| :--- | ---: | ---: | ---: | ---: |\n")
+        for pf in rep.per_file {
+            out.push("| `${pf.rel_path}` | ${pf.killed} | ${pf.viable} | ${format_opt_bp_pct(pf.kill_rate_bp)} | ${pf.unviable} |\n")
+        }
+    }
+
+    if !rep.survivors.is_empty() {
+        out.push("\n<details>\n<summary>Surviving Mutants (${rep.survivors.len()})</summary>\n\n")
+        for m in rep.survivors {
+            out.push("- **#${m.id}** `[${category_name(m.category)}]` `${m.rel_path}:${m.line_no}` (${m.desc}): `${m.orig_line.trim()}` -> `${m.mut_line.trim()}`\n")
+        }
+        out.push("\n</details>\n")
+    }
+    out
+}
+
+/// Encodes surviving mutants as valid SARIF v2.1.0 JSON for GitHub Code Scanning.
+pub fn format_sarif_report(rep: MutationReport) -> str {
+    let out: str = "{\n"
+    out.push("  \"$$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n")
+    out.push("  \"version\": \"2.1.0\",\n")
+    out.push("  \"runs\": [\n")
+    out.push("    {\n")
+    out.push("      \"tool\": {\n")
+    out.push("        \"driver\": {\n")
+    out.push("          \"name\": \"blood-mutants\",\n")
+    out.push("          \"version\": ")
+    push_json_str(mut out, VERSION)
+    out.push(",\n          \"informationUri\": \"https://github.com/jackrdye/blood-mutants\"\n")
+    out.push("        }\n")
+    out.push("      },\n")
+    out.push("      \"results\": [")
+    if !rep.survivors.is_empty() {
+        out.push("\n")
+        for i in 0..rep.survivors.len() {
+            let m: Mutant = rep.survivors[i]
+            let rule_id: str = "blood-mutants/${category_name(m.category)}"
+            let msg: str = "Surviving mutant #${m.id} (${m.desc}): ${m.orig_line.trim()} ==> ${m.mut_line.trim()}"
+            out.push("        {\n")
+            out.push("          \"ruleId\": ")
+            push_json_str(mut out, rule_id)
+            out.push(",\n          \"level\": \"warning\",\n")
+            out.push("          \"message\": { \"text\": ")
+            push_json_str(mut out, msg)
+            out.push(" },\n")
+            out.push("          \"locations\": [\n")
+            out.push("            {\n")
+            out.push("              \"physicalLocation\": {\n")
+            out.push("                \"artifactLocation\": { \"uri\": ")
+            push_json_str(mut out, m.rel_path)
+            out.push(" },\n")
+            out.push("                \"region\": { \"startLine\": ${m.line_no} }\n")
+            out.push("              }\n")
+            out.push("            }\n")
+            out.push("          ]\n")
+            out.push("        }")
+            if i + 1 < rep.survivors.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push("      ")
+    }
+    out.push("]\n")
+    out.push("    }\n")
+    out.push("  ]\n")
+    out.push("}\n")
+    out
+}
